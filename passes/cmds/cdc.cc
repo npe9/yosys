@@ -128,9 +128,11 @@ struct CdcAnalyzer
 	// $dffe-style CE, or D = $mux with the flop's own Q on one input.
 	// src = the data bit captured; it must be a launch flop's Q in a
 	// foreign domain (logic in front of the capture is not qualified data)
-	bool qd_split(const Crossing &c, SigBit &en, bool &en_inv, SigBit &src, bool &cone)
+	bool qd_split(const Crossing &c, SigBit &en, bool &en_inv, SigSpec &srcs, bool &cone)
 	{
 		cone = false;
+		srcs = SigSpec();
+		SigBit src;
 		FfData ff(nullptr, c.ffcell);
 		if (c.qidx < 0 || c.qidx >= GetSize(ff.sig_q))
 			return false;
@@ -167,14 +169,81 @@ struct CdcAnalyzer
 			return false;
 		if (sit->second.first->is_builtin_ff()) {
 			int sd = ff_domain(sit->second.first);
+			srcs = src;
 			return sd >= 0 && c.srcs.count(sd);
 		}
 		// FIFO read (fifo, 2026-11-30): the captured word is a read
 		// multiplexer over storage flops of the one source domain,
 		// addressed by destination-domain flops
-		if (!qd_read_mux(src, *c.srcs.begin(), c.dst))
+		if (qd_read_mux(src, *c.srcs.begin(), c.dst)) {
+			srcs = src;
+			cone = true;
+			return true;
+		}
+		// FIFO read through consumer logic (cdc7, 2026-12-01): the captured
+		// bit is destination-side logic (acc + word, err | (word != exp),
+		// first-word-fall-through compare) over read-multiplexer outputs
+		if (!qd_consumer(src, *c.srcs.begin(), c.dst, srcs))
 			return false;
 		cone = true;
+		return true;
+	}
+
+	// Backward walk from a captured bit through combinational consumer
+	// logic, stopping at every net that is a FIFO read multiplexer output
+	// (qd_read_mux); the other leaves must be destination-domain flops or
+	// constants.  A port, an undriven net, a source-domain or foreign flop
+	// outside a read multiplexer, a latch, a memory or a submodule
+	// disqualifies.  The obligation is then stated on the multiplexer
+	// output bits (`muxes`), not on the consumer's output: the consumer
+	// need not be injective ($ne, $or, masks), so its output can stay
+	// stable while the word it reads changes.
+	bool qd_consumer(SigBit out, int sd, int dd, SigSpec &muxes)
+	{
+		pool<SigBit> seen, found;
+		std::vector<SigBit> work;
+		work.push_back(out);
+		seen.insert(out);
+		while (!work.empty()) {
+			if (GetSize(seen) > 4096) {
+				bound_hits++;
+				return false;
+			}
+			SigBit b = work.back();
+			work.pop_back();
+			if (!b.wire)
+				continue;
+			if (b.wire->port_input)
+				return false;
+			auto dit = drivers.find(b);
+			if (dit == drivers.end())
+				return false;
+			Cell *drv = dit->second.first;
+			if (drv->is_builtin_ff()) {
+				if (drv->type.in(ID($dl), ID($dlatch)) || ff_domain(drv) != dd)
+					return false;
+				continue;
+			}
+			if (drv->is_mem_cell() || !drv->type.begins_with("$") ||
+					drv->type.in(ID($anyseq), ID($anyconst), ID($allseq), ID($allconst)) ||
+					(module->design && module->design->module(drv->type) != nullptr))
+				return false;
+			if (b != out && qd_read_mux(b, sd, dd)) {
+				found.insert(b);
+				continue;
+			}
+			for (auto &conn : drv->connections())
+				if (drv->input(conn.first))
+					for (auto ib : sigmap(conn.second))
+						if (ib.wire && seen.insert(ib).second)
+							work.push_back(ib);
+		}
+		if (found.empty())
+			return false;
+		std::vector<SigBit> fv(found.begin(), found.end());
+		std::sort(fv.begin(), fv.end());
+		for (auto fb : fv)
+			muxes.append(fb);
 		return true;
 	}
 
@@ -1683,8 +1752,83 @@ struct CdcAnalyzer
 		return !ez->solve(ez->NOT(ez->OR(same, ez->OR(up, down))));
 	}
 
+	// Gray register form (cdc7, 2026-12-01): the crossing bits are the Q
+	// of one source register G (D cone may read G itself, e.g. a
+	// Gray-only pointer g <= b2g(g2b(g) + inc)); SAT proves D ^ Q has at
+	// most one bit set for EVERY current state and input.  Every G state
+	// is checked, so no invariant is needed; a Cummings pair (G loads the
+	// encoding of a separate binary register's next value) fails this
+	// check and is handled by gray_next_step_ok.
+	bool gray_reg_step_ok(const std::vector<SigBit> &gbits)
+	{
+		SigSpec q, dsig;
+		int dom = -1;
+		for (auto g : gbits) {
+			SigBit b = sigmap(g);
+			auto dit = drivers.find(b);
+			if (dit == drivers.end() || !dit->second.first->is_builtin_ff())
+				return false;
+			Cell *cell = dit->second.first;
+			if (cell->type.in(ID($dl), ID($dlatch)))
+				return false;
+			FfData ff(nullptr, cell);
+			int idx = dit->second.second;
+			if (!ff.has_clk || ff.has_aload || ff.has_sr || idx < 0 || idx >= GetSize(ff.sig_d))
+				return false;
+			int d = ff_domain(cell);
+			if (d < 0 || (dom >= 0 && d != dom))
+				return false;
+			dom = d;
+			q.append(b);
+			dsig.append(sigmap(ff.sig_d[idx]));
+		}
+		int n = GetSize(q);
+		if (n < 2)
+			return false;
+		pool<Cell *> cone;
+		std::vector<SigBit> work;
+		pool<SigBit> seen;
+		for (auto b : dsig)
+			if (b.wire && seen.insert(b).second)
+				work.push_back(b);
+		while (!work.empty()) {
+			SigBit b = work.back();
+			work.pop_back();
+			auto dit = drivers.find(b);
+			if (dit == drivers.end())
+				continue;
+			Cell *drv = dit->second.first;
+			if (drv->is_builtin_ff() || drv->type.in(ID($dl), ID($dlatch)))
+				continue;
+			if (!cone.insert(drv).second)
+				continue;
+			if (GetSize(cone) > 2000) {
+				bound_hits++;
+				return false;
+			}
+			for (auto &conn : drv->connections())
+				if (drv->input(conn.first))
+					for (auto ib : sigmap(conn.second))
+						if (ib.wire && seen.insert(ib).second)
+							work.push_back(ib);
+		}
+		ezSatPtr ez;
+		SatGen satgen(ez.get(), &sigmap);
+		for (Cell *c : cone)
+			if (!satgen.importCell(c))
+				return false;
+		std::vector<int> qv = satgen.importSigSpec(q), dv = satgen.importSigSpec(dsig);
+		std::vector<int> x = ez->vec_xor(dv, qv);
+		std::vector<int> xm1 = ez->vec_sub(x, ez->vec_const_unsigned(1, n));
+		// x & (x - 1) == 0  <=>  at most one bit of x is set
+		int le1 = ez->vec_eq(ez->vec_and(x, xm1), ez->vec_const_unsigned(0, n));
+		return !ez->solve(ez->NOT(le1));
+	}
+
 	bool gray_step_ok(std::vector<SigBit> wbits, const std::vector<SigBit> *gbits = nullptr)
 	{
+		if (gbits != nullptr && gray_reg_step_ok(*gbits))
+			return true;
 		int n = GetSize(wbits);
 		if (n < 1)
 			return false;
@@ -1777,29 +1921,35 @@ struct CdcAnalyzer
 	bool gray_decoder(const std::vector<Crossing> &comp)
 	{
 		int n = GetSize(comp);
-		std::vector<SigBit> qbits(n);
+		// every chain stage from the second on is a synchronized copy of
+		// bit k: a pass-through register after the second stage (e.g. one
+		// bit of a registered decode, val[3] <= s2[3]) extends the chain
+		// for that bit alone, so the logic may read any of them (cdc7)
+		dict<SigBit, int> qidx;
 		pool<Cell *> xorpool;
 		for (int k = 0; k < n; k++) {
 			auto chain = sync_chain(comp[k].ffcell, comp[k].qidx, comp[k].dst);
 			if (GetSize(chain) < 2)
 				return false;
-			Cell *tail = chain.back().first;
-			FfData ff(nullptr, tail);
-			if (chain.back().second < 0 || chain.back().second >= GetSize(ff.sig_q))
-				return false;
-			qbits[k] = sigmap(ff.sig_q[chain.back().second]);
-			pool<Cell *> comb;
-			pool<std::pair<Cell *, int>> sinks;
-			q_cone(tail, chain.back().second, comb, sinks);
-			for (Cell *c : comb)
-				if (c->type == ID($xor))
-					xorpool.insert(c);
+			for (int s = 1; s < GetSize(chain); s++) {
+				Cell *st = chain[s].first;
+				FfData ff(nullptr, st);
+				if (chain[s].second < 0 || chain[s].second >= GetSize(ff.sig_q))
+					return false;
+				SigBit qb = sigmap(ff.sig_q[chain[s].second]);
+				if (qidx.count(qb) && qidx.at(qb) != k)
+					return false;
+				qidx[qb] = k;
+				pool<Cell *> comb;
+				pool<std::pair<Cell *, int>> sinks;
+				q_cone(st, chain[s].second, comb, sinks);
+				for (Cell *c : comb)
+					if (c->type == ID($xor))
+						xorpool.insert(c);
+			}
 		}
 		if (xorpool.empty())
 			return false;
-		dict<SigBit, int> qidx;
-		for (int k = 0; k < n; k++)
-			qidx[qbits[k]] = k;
 		struct Cand {
 			SigBit y, p, q;
 		};
@@ -1840,7 +1990,7 @@ struct CdcAnalyzer
 			return false;
 		};
 		for (auto &cd : cands) {
-			if (!qidx.count(cd.p) || !qidx.count(cd.q))
+			if (!qidx.count(cd.p) || !qidx.count(cd.q) || qidx[cd.p] == qidx[cd.q])
 				continue;
 			std::vector<char> used(n, 0);
 			used[qidx[cd.p]] = 1;
@@ -1864,29 +2014,35 @@ struct CdcAnalyzer
 	bool eq_gray_compare(const std::vector<Crossing> &comp)
 	{
 		int n = GetSize(comp);
-		std::vector<SigBit> qbits(n);
+		// every chain stage from the second on is a synchronized copy of
+		// bit k: a pass-through register after the second stage (e.g. one
+		// bit of a registered decode, val[3] <= s2[3]) extends the chain
+		// for that bit alone, so the logic may read any of them (cdc7)
+		dict<SigBit, int> qidx;
 		pool<Cell *> eqpool;
 		for (int k = 0; k < n; k++) {
 			auto chain = sync_chain(comp[k].ffcell, comp[k].qidx, comp[k].dst);
 			if (GetSize(chain) < 2)
 				return false;
-			Cell *tail = chain.back().first;
-			FfData ff(nullptr, tail);
-			if (chain.back().second < 0 || chain.back().second >= GetSize(ff.sig_q))
-				return false;
-			qbits[k] = sigmap(ff.sig_q[chain.back().second]);
-			pool<Cell *> comb;
-			pool<std::pair<Cell *, int>> sinks;
-			q_cone(tail, chain.back().second, comb, sinks);
-			for (Cell *c : comb)
-				if (c->type == ID($eq))
-					eqpool.insert(c);
+			for (int s = 1; s < GetSize(chain); s++) {
+				Cell *st = chain[s].first;
+				FfData ff(nullptr, st);
+				if (chain[s].second < 0 || chain[s].second >= GetSize(ff.sig_q))
+					return false;
+				SigBit qb = sigmap(ff.sig_q[chain[s].second]);
+				if (qidx.count(qb) && qidx.at(qb) != k)
+					return false;
+				qidx[qb] = k;
+				pool<Cell *> comb;
+				pool<std::pair<Cell *, int>> sinks;
+				q_cone(st, chain[s].second, comb, sinks);
+				for (Cell *c : comb)
+					if (c->type == ID($eq))
+						eqpool.insert(c);
+			}
 		}
 		if (eqpool.empty())
 			return false;
-		dict<SigBit, int> qidx;
-		for (int k = 0; k < n; k++)
-			qidx[qbits[k]] = k;
 
 		// Resolve one synced-side operand bit back through up to 4 hops of
 		// single-bit inverters to a synced tail Q bit; returns its component
@@ -2092,7 +2248,8 @@ struct CdcAnalyzer
 				std::string cls = GetSize(unsynced) > 1 ?
 						"unsynchronized-bus" : "unsynchronized-bit";
 				std::string oblig;
-				SigBit qen, qsrc;
+				SigBit qen;
+				SigSpec qsrc;
 				bool qinv = false, qcone = false;
 				if (!async_declared(c.srcs, c.dst) && qd_split(c, qen, qinv, qsrc, qcone) &&
 						qd_enable_ok(qen, c.dst, sync_outs, qcone ? 2 : 0)) {
@@ -2133,7 +2290,15 @@ struct CdcAnalyzer
 					}
 					if (qd_obligs[it->second].cone != qcone)
 						qd_obligs[it->second].dropped = true;	// mixed shapes: not handled
-					qd_obligs[it->second].src.append(qsrc);
+					{
+						// consumer logic: many captured bits read the same
+						// multiplexer outputs; keep each data bit once
+						auto &os = qd_obligs[it->second].src;
+						pool<SigBit> have(os.begin(), os.end());
+						for (auto qb : qsrc)
+							if (have.insert(qb).second)
+								os.append(qb);
+					}
 					oblig = qd_obligs[it->second].name;
 				}
 				// SDC pairing: a crossing the constraints declared

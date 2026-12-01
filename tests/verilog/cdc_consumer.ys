@@ -1,0 +1,110 @@
+# cdc7 (2026-12-01): Gray-only pointer step (C), pass-through decode stage (D),
+# FIFO read word through consumer logic (B).  See cdc_consumer.sv.
+read_verilog -sv cdc_consumer.sv
+design -save src
+
+# C: Gray-only counter: D ^ Q has at most one bit set for every state
+design -load src
+hierarchy -top c7_gray
+proc
+flatten
+memory_map
+opt_clean
+logger -expect log "OK: +gray-bus +clk_a -> clk_b" 4
+cdc -obligations
+logger -check-expected
+
+# C negative: steps by 2
+design -load src
+chparam -set STEP2 1 c7_gray
+hierarchy -top c7_gray
+proc
+flatten
+memory_map
+opt_clean
+logger -expect log "WARNING: +gray-bus-unverified +clk_a -> clk_b" 4
+cdc -obligations
+logger -check-expected
+
+# C negative: no gray->bin before the increment
+design -load src
+chparam -set BADG2B 1 c7_gray
+hierarchy -top c7_gray
+proc
+flatten
+memory_map
+opt_clean
+logger -expect log "WARNING: +gray-bus-unverified +clk_a -> clk_b" 4
+cdc -obligations
+logger -check-expected
+
+# D: the decode may read the pass-through stage of the MSB
+design -load src
+hierarchy -top c7_dec
+proc
+flatten
+memory_map
+opt_clean
+logger -expect log "OK: +gray-bus +clk_a -> clk_b" 5
+cdc -obligations
+logger -check-expected
+
+# D negative: a binary bus with the same decode
+design -load src
+chparam -set BIN 1 c7_dec
+hierarchy -top c7_dec
+proc
+flatten
+memory_map
+opt_clean
+logger -expect log "WARNING: +synced-bus +clk_a -> clk_b" 5
+cdc -obligations
+logger -check-expected
+
+# B: acc + word and err | (word != exp): one obligation per capture register, on the read word
+design -load src
+hierarchy -top c7_fifo
+proc
+flatten
+memory_map
+opt_clean
+logger -expect log "added obligation cdc_qd_[01] \(8 data bits, FIFO read mux of" 2
+cdc -obligations
+logger -check-expected
+select -assert-count 2 c7_fifo/a:cdc_obligation
+
+# B negative: a raw clk_a register in the sum: no candidate
+design -load src
+chparam -set V 1 c7_fifo
+hierarchy -top c7_fifo
+proc
+flatten
+memory_map
+opt_clean
+cdc -obligations
+select -assert-none c7_fifo/a:cdc_obligation
+
+# B negative: the compare reads storage directly: no candidate
+design -load src
+chparam -set V 2 c7_fifo
+hierarchy -top c7_fifo
+proc
+flatten
+memory_map
+opt_clean
+cdc -obligations
+select -assert-none c7_fifo/a:cdc_obligation
+
+# B unsafe: late storage write: the obligations are made and fail
+design -load src
+chparam -set V 3 c7_fifo
+hierarchy -top c7_fifo
+proc
+flatten
+memory_map
+opt_clean
+cdc -obligations
+select -assert-count 2 c7_fifo/a:cdc_obligation
+clk2fflogic
+opt_clean
+sat -seq 20 -prove-asserts -set-init-zero -falsify c7_fifo

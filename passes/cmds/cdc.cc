@@ -110,6 +110,13 @@ struct CdcAnalyzer
 		SigBit en;
 		bool en_inv;
 		SigSpec src;
+		// fifo (2026-11-30): src is the output of a read multiplexer over
+		// source-domain storage flops, selected by destination-domain flops
+		bool cone = false;
+		int sd = -1, dd = -1;
+		bool has_arst = false, pol_arst = false;
+		SigBit arst;
+		bool dropped = false;
 	};
 	std::vector<QdObligation> qd_obligs;
 	std::map<std::tuple<Cell *, SigBit, bool>, int> qd_index;
@@ -119,8 +126,9 @@ struct CdcAnalyzer
 	// $dffe-style CE, or D = $mux with the flop's own Q on one input.
 	// src = the data bit captured; it must be a launch flop's Q in a
 	// foreign domain (logic in front of the capture is not qualified data)
-	bool qd_split(const Crossing &c, SigBit &en, bool &en_inv, SigBit &src)
+	bool qd_split(const Crossing &c, SigBit &en, bool &en_inv, SigBit &src, bool &cone)
 	{
+		cone = false;
 		FfData ff(nullptr, c.ffcell);
 		if (c.qidx < 0 || c.qidx >= GetSize(ff.sig_q))
 			return false;
@@ -153,32 +161,125 @@ struct CdcAnalyzer
 				return false;
 		}
 		auto sit = drivers.find(src);
-		if (!src.wire || sit == drivers.end() || !sit->second.first->is_builtin_ff())
+		if (!src.wire || sit == drivers.end() || GetSize(c.srcs) != 1)
 			return false;
-		int sd = ff_domain(sit->second.first);
-		return sd >= 0 && c.srcs.count(sd) && GetSize(c.srcs) == 1;
+		if (sit->second.first->is_builtin_ff()) {
+			int sd = ff_domain(sit->second.first);
+			return sd >= 0 && c.srcs.count(sd);
+		}
+		// FIFO read (fifo, 2026-11-30): the captured word is a read
+		// multiplexer over storage flops of the one source domain,
+		// addressed by destination-domain flops
+		if (!qd_read_mux(src, *c.srcs.begin(), c.dst))
+			return false;
+		cone = true;
+		return true;
+	}
+
+	// Backward walk from a captured bit with a role per net: DATA nets may
+	// pass only through multiplexer data inputs ($mux/$pmux A/B, $bmux and
+	// $shiftx A, $pos) and must end at flops of source domain sd (or
+	// constants); SELECT nets (mux selects, $shiftx B, and anything in
+	// their cone) may use any combinational cell and must end at flops of
+	// destination domain dd (or constants).  A port, an undriven net, a
+	// latch, a memory cell, a submodule, or a flop of any other domain in
+	// either role disqualifies.  At least one mux and one storage flop.
+	bool qd_read_mux(SigBit out, int sd, int dd)
+	{
+		pool<std::pair<SigBit, int>> seen;
+		std::vector<std::pair<SigBit, int>> work;
+		bool any_src = false, any_mux = false;
+		work.push_back(std::make_pair(out, 0));
+		seen.insert(std::make_pair(out, 0));
+		auto push = [&](const SigSpec &sig, int role) {
+			for (auto ib : sigmap(sig))
+				if (ib.wire && seen.insert(std::make_pair(ib, role)).second)
+					work.push_back(std::make_pair(ib, role));
+		};
+		while (!work.empty()) {
+			if (GetSize(seen) > 4096) {
+				bound_hits++;
+				return false;
+			}
+			SigBit b = work.back().first;
+			int role = work.back().second;
+			work.pop_back();
+			if (!b.wire)
+				continue;
+			if (b.wire->port_input)
+				return false;
+			auto dit = drivers.find(b);
+			if (dit == drivers.end())
+				return false;
+			Cell *drv = dit->second.first;
+			if (drv->is_builtin_ff()) {
+				int fd = ff_domain(drv);
+				if (fd < 0 || drv->type.in(ID($dl), ID($dlatch)))
+					return false;
+				if (role == 0) {
+					if (fd != sd)
+						return false;
+					any_src = true;
+				} else if (fd != dd)
+					return false;
+				continue;
+			}
+			if (drv->is_mem_cell() || (module->design && module->design->module(drv->type) != nullptr))
+				return false;
+			if (role == 1) {
+				for (auto &conn : drv->connections())
+					if (drv->input(conn.first))
+						push(conn.second, 1);
+				continue;
+			}
+			if (drv->type.in(ID($mux), ID($pmux))) {
+				push(drv->getPort(ID::A), 0);
+				push(drv->getPort(ID::B), 0);
+				push(drv->getPort(ID::S), 1);
+				any_mux = true;
+			} else if (drv->type == ID($bmux)) {
+				push(drv->getPort(ID::A), 0);
+				push(drv->getPort(ID::S), 1);
+				any_mux = true;
+			} else if (drv->type == ID($shiftx)) {
+				push(drv->getPort(ID::A), 0);
+				push(drv->getPort(ID::B), 1);
+				any_mux = true;
+			} else if (drv->type == ID($pos))
+				push(drv->getPort(ID::A), 0);
+			else
+				return false;
+		}
+		return any_src && any_mux;
 	}
 
 	// the enable's backward cone (through comb logic, bounded) may contain
 	// only destination-domain flops and constants, and must contain a
 	// synchronizer output (chain stage >= 2) from the data's source domain;
 	// a port, an undriven net or a foreign flop disqualifies
-	bool qd_enable_ok(SigBit en, int d_ff, const pool<SigBit> &sync_outs)
+	// ff_depth > 0 (FIFO reads only): the cone may also pass through up to
+	// ff_depth levels of destination-domain flops (a registered empty flag
+	// computed from a synchronized pointer); every flop on the way must be
+	// of the destination domain, so a raw foreign pointer still disqualifies
+	bool qd_enable_ok(SigBit en, int d_ff, const pool<SigBit> &sync_outs, int ff_depth = 0)
 	{
 		pool<SigBit> seen;
 		std::vector<SigBit> work;
+		dict<SigBit, int> depth;
 		bool found = false;
 		if (!en.wire)
 			return false;
 		work.push_back(en);
 		seen.insert(en);
+		depth[en] = ff_depth;
 		while (!work.empty()) {
-			if (GetSize(seen) > 256) {
+			if (GetSize(seen) > (ff_depth > 0 ? 4096 : 256)) {
 				bound_hits++;
 				return false;
 			}
 			SigBit b = work.back();
 			work.pop_back();
+			int dep = depth.at(b, 0);
 			if (!b.wire)
 				continue;
 			if (b.wire->port_input)
@@ -192,6 +293,21 @@ struct CdcAnalyzer
 					return false;
 				if (sync_outs.count(b))
 					found = true;
+				else if (dep > 0) {
+					FfData f(nullptr, drv);
+					if (f.has_aload || f.has_sr)
+						return false;
+					SigSpec next = f.sig_d;
+					if (f.has_ce)
+						next.append(f.sig_ce);
+					if (f.has_srst)
+						next.append(f.sig_srst);
+					for (auto ib : sigmap(next))
+						if (ib.wire && (seen.insert(ib).second || depth.at(ib, 0) < dep - 1)) {
+							depth[ib] = dep - 1;
+							work.push_back(ib);
+						}
+				}
 				continue;
 			}
 			if (drv->is_mem_cell() || (module->design && module->design->module(drv->type) != nullptr))
@@ -200,15 +316,92 @@ struct CdcAnalyzer
 				if (!drv->input(conn.first))
 					continue;
 				for (auto ib : sigmap(conn.second))
-					if (ib.wire && seen.insert(ib).second)
+					if (ib.wire && (seen.insert(ib).second || depth.at(ib, 0) < dep)) {
+						depth[ib] = dep;
 						work.push_back(ib);
+					}
 			}
 		}
 		return found;
 	}
 
+	// a copy of the combinational cells `cells` whose inputs read `leaf`
+	// in place of the named leaf bits; returns `out` in the copy
+	SigSpec qd_clone(const SigSpec &out, const pool<Cell *> &cells, const dict<SigBit, SigBit> &leaf)
+	{
+		dict<SigBit, SigBit> omap;
+		std::vector<std::pair<Cell *, Cell *>> pairs;
+		for (Cell *c : cells) {
+			Cell *n = module->addCell(NEW_ID, c->type);
+			n->parameters = c->parameters;
+			for (auto &conn : c->connections())
+				if (c->output(conn.first)) {
+					Wire *w = module->addWire(NEW_ID, GetSize(conn.second));
+					n->setPort(conn.first, w);
+					SigSpec os = sigmap(conn.second);
+					for (int k = 0; k < GetSize(os); k++)
+						if (os[k].wire)
+							omap[os[k]] = SigBit(w, k);
+				}
+			pairs.push_back(std::make_pair(c, n));
+		}
+		auto map = [&](const SigSpec &sig) {
+			SigSpec r;
+			for (auto b : sigmap(sig)) {
+				auto it = leaf.find(b);
+				if (it != leaf.end()) {
+					r.append(it->second);
+					continue;
+				}
+				auto jt = omap.find(b);
+				r.append(jt != omap.end() ? jt->second : b);
+			}
+			return r;
+		};
+		for (auto &p : pairs)
+			for (auto &conn : p.first->connections())
+				if (p.first->input(conn.first))
+					p.second->setPort(conn.first, map(conn.second));
+		return map(out);
+	}
+
 	void qd_emit()
 	{
+		// FIFO read cones, computed while `drivers` is still current
+		struct QdCone {
+			pool<Cell *> cells;
+			dict<SigBit, bool> leaf_src;	// flop Q leaf -> source domain?
+		};
+		std::vector<QdCone> cones(GetSize(qd_obligs));
+		for (int i = 0; i < GetSize(qd_obligs); i++) {
+			auto &o = qd_obligs[i];
+			if (!o.cone || o.dropped)
+				continue;
+			pool<SigBit> seen;
+			std::vector<SigBit> work;
+			for (auto b : sigmap(o.src))
+				if (b.wire && seen.insert(b).second)
+					work.push_back(b);
+			while (!work.empty()) {
+				SigBit b = work.back();
+				work.pop_back();
+				auto dit = drivers.find(b);
+				if (dit == drivers.end())
+					continue;
+				Cell *drv = dit->second.first;
+				if (drv->is_builtin_ff()) {
+					cones[i].leaf_src[b] = ff_domain(drv) == o.sd;
+					continue;
+				}
+				if (!cones[i].cells.insert(drv).second)
+					continue;
+				for (auto &conn : drv->connections())
+					if (drv->input(conn.first))
+						for (auto ib : sigmap(conn.second))
+							if (ib.wire && seen.insert(ib).second)
+								work.push_back(ib);
+			}
+		}
 		// reset quiescence (2026-11-24, -reset-quiet): every primary input
 		// that drives an async or sync flop reset is cut off and tied to its
 		// inactive level, and the flops it resets start at their reset value
@@ -217,7 +410,16 @@ struct CdcAnalyzer
 		// a reset mid-transfer is reported as its own finding (reset-abort).
 		// A structural tie, not an $assume: ic3 proves the tied model in
 		// seconds where the assumed one timed out.
-		if (want_reset_quiet && !qd_obligs.empty()) {
+		// power-on reset (2026-11-30): with or without -reset-quiet, the
+		// flops a primary-input reset resets start at their reset value
+		// (the design is reset at power-up); the free proof keeps the
+		// resets themselves free.  Before, those flops started at zero
+		// (ic3 -init-zero), not in their reset state: a FIFO whose two
+		// domains share one reset failed from that unreachable start
+		// (empty flag low with equal pointers) and was reported as
+		// reset-abort.
+		dict<SigBit, SigBit> repl;	// primary reset input -> its inactive constant
+		if (!qd_obligs.empty()) {
 			std::map<SigBit, bool> resets;	// bit -> active polarity
 			for (auto cell : module->cells()) {
 				if (!cell->is_builtin_ff())
@@ -228,12 +430,14 @@ struct CdcAnalyzer
 				if (f.has_srst && GetSize(f.sig_srst) == 1)
 					resets.emplace(sigmap(f.sig_srst[0]), f.pol_srst);
 			}
-			dict<SigBit, SigBit> repl;
 			for (auto &r : resets) {
 				if (!r.first.wire || !r.first.wire->port_input)
 					continue;
 				repl[r.first] = r.second ? State::S0 : State::S1;	// inactive level
-				log("  reset %s tied inactive, its flops start at their reset value (-reset-quiet)\n", log_signal(r.first));
+				if (want_reset_quiet)
+					log("  reset %s tied inactive, its flops start at their reset value (-reset-quiet)\n", log_signal(r.first));
+				else
+					log("  reset %s left free, its flops start at their reset value\n", log_signal(r.first));
 			}
 			// the flops these resets reset start in their reset state
 			if (!repl.empty()) {
@@ -251,7 +455,7 @@ struct CdcAnalyzer
 					f.emit();
 				}
 			}
-			if (!repl.empty())
+			if (want_reset_quiet && !repl.empty())
 				for (auto cell : module->cells()) {
 					std::vector<std::pair<IdString, SigSpec>> upd;
 					for (auto &conn : cell->connections()) {
@@ -270,7 +474,10 @@ struct CdcAnalyzer
 						cell->setPort(u.first, u.second);
 				}
 		}
-		for (auto &o : qd_obligs) {
+		for (int oi = 0; oi < GetSize(qd_obligs); oi++) {
+			auto &o = qd_obligs[oi];
+			if (o.dropped)
+				continue;
 			auto ff = [&](SigSpec d) {
 				Wire *w = module->addWire(NEW_ID, GetSize(d));
 				w->attributes[ID::init] = Const(State::S0, GetSize(d));
@@ -280,17 +487,54 @@ struct CdcAnalyzer
 			SigSpec clk_q = ff(o.clk);
 			SigSpec en = o.en_inv ? module->Not(NEW_ID, o.en) : SigSpec(o.en);
 			SigSpec en_q = ff(en);
-			SigSpec d1 = ff(o.src), d2 = ff(d1);
+			// the capture at edge step t takes the D value of step t-1;
+			// the word must not change in the window t-2..t.  For a FIFO
+			// read the multiplexer is evaluated three times under the
+			// address of step t-1 (the address itself changes at the
+			// capturing edge), with the storage flops at t, t-1 and t-2.
+			SigSpec cur = o.src, d1, d2;
+			if (!o.cone) {
+				d1 = ff(o.src);
+				d2 = ff(d1);
+			} else {
+				dict<SigBit, SigBit> m0, m1, m2;
+				for (auto &l : cones[oi].leaf_src) {
+					SigBit q1 = ff(l.first)[0];
+					if (l.second) {
+						SigBit q2 = ff(q1)[0];
+						m1[l.first] = q1;
+						m2[l.first] = q2;
+					} else {
+						m0[l.first] = q1;
+						m1[l.first] = q1;
+						m2[l.first] = q1;
+					}
+				}
+				cur = qd_clone(o.src, cones[oi].cells, m0);
+				d1 = qd_clone(o.src, cones[oi].cells, m1);
+				d2 = qd_clone(o.src, cones[oi].cells, m2);
+			}
 			SigSpec warm1 = ff(State::S1), warm2 = ff(warm1);
 			SigSpec edge = o.pol_clk ?
 					module->And(NEW_ID, o.clk, module->Not(NEW_ID, clk_q)) :
 					module->And(NEW_ID, module->Not(NEW_ID, o.clk), clk_q);
 			SigSpec ev = module->And(NEW_ID, module->And(NEW_ID, edge, en_q), warm2);
-			SigSpec ok = module->And(NEW_ID, module->Eq(NEW_ID, o.src, d1), module->Eq(NEW_ID, d1, d2));
+			if (o.has_arst) {
+				// Q at step t is the reset value when the reset is active at
+				// t or t-1 (clk2fflogic samples it): nothing is captured
+				SigBit ar = o.arst;
+				if (want_reset_quiet && repl.count(ar))
+					ar = repl.at(ar);
+				SigSpec act = o.pol_arst ? SigSpec(ar) : module->Not(NEW_ID, ar);
+				SigSpec act_q = ff(act);
+				ev = module->And(NEW_ID, ev, module->Not(NEW_ID, module->Or(NEW_ID, act, act_q)));
+			}
+			SigSpec ok = module->And(NEW_ID, module->Eq(NEW_ID, cur, d1), module->Eq(NEW_ID, d1, d2));
 			SigSpec a = module->Or(NEW_ID, module->Not(NEW_ID, ev), ok);
 			Cell *as = module->addAssert(RTLIL::escape_id(o.name), a, State::S1);
 			as->set_bool_attribute(ID(cdc_obligation));
-			log("  added obligation %s (%d data bits)\n", o.name.c_str(), GetSize(o.src));
+			log("  added obligation %s (%d data bits%s)\n", o.name.c_str(), GetSize(o.src),
+					o.cone ? stringf(", FIFO read mux of %d cells", GetSize(cones[oi].cells)).c_str() : "");
 		}
 	}
 
@@ -1279,7 +1523,157 @@ struct CdcAnalyzer
 	// input (a sufficient check: a counter that loads arbitrary values, or
 	// steps by 3, fails it).  Unsupported cells or a non-register vector:
 	// unverified.
-	bool gray_step_ok(std::vector<SigBit> wbits)
+	// Cummings form (fifo, 2026-11-30): the encoded vector is the NEXT
+	// binary value bnext (comb), and both the Gray register G (D =
+	// bin2gray(bnext)) and a binary register B (D = bnext) load it on the
+	// same clock, enable and reset; with G's reset value equal to
+	// bin2gray(B's) the invariant G = bin2gray(B) holds after the first edge
+	// or reset, so G steps by one bit iff bnext - B.Q is in {0, +1, -1}.
+	bool gray_next_step_ok(const std::vector<SigBit> &wbits, const std::vector<SigBit> &gbits)
+	{
+		int n = GetSize(wbits);
+		std::vector<std::pair<Cell *, int>> gff, bff;
+		for (auto g : gbits) {
+			auto dit = drivers.find(sigmap(g));
+			if (dit == drivers.end() || !dit->second.first->is_builtin_ff())
+				return false;
+			gff.push_back(dit->second);
+		}
+		FfData ref(nullptr, gff.front().first);
+		if (!ref.has_clk || ref.has_aload || ref.has_sr || GetSize(ref.sig_clk) != 1)
+			return false;
+		auto same_ctl = [&](Cell *cell) {
+			FfData f(nullptr, cell);
+			if (!f.has_clk || f.has_aload || f.has_sr || GetSize(f.sig_clk) != 1)
+				return false;
+			if (sigmap(f.sig_clk) != sigmap(ref.sig_clk) || f.pol_clk != ref.pol_clk)
+				return false;
+			if (f.has_ce != ref.has_ce || (f.has_ce && (sigmap(f.sig_ce) != sigmap(ref.sig_ce) || f.pol_ce != ref.pol_ce)))
+				return false;
+			if (f.has_arst != ref.has_arst || (f.has_arst && (sigmap(f.sig_arst) != sigmap(ref.sig_arst) || f.pol_arst != ref.pol_arst)))
+				return false;
+			if (f.has_srst != ref.has_srst || (f.has_srst && (sigmap(f.sig_srst) != sigmap(ref.sig_srst) ||
+					f.pol_srst != ref.pol_srst || f.ce_over_srst != ref.ce_over_srst)))
+				return false;
+			return true;
+		};
+		// each G bit's D is a $xor output (one register stage, no pipeline)
+		SigSpec gd, grst;
+		for (auto &p : gff) {
+			if (!same_ctl(p.first))
+				return false;
+			FfData f(nullptr, p.first);
+			SigBit d = sigmap(f.sig_d[p.second]);
+			auto dit = drivers.find(d);
+			if (dit == drivers.end() || dit->second.first->type != ID($xor))
+				return false;
+			gd.append(d);
+			if (f.has_arst)
+				grst.append(f.val_arst[p.second]);
+			else if (f.has_srst)
+				grst.append(f.val_srst[p.second]);
+		}
+		// B: a register of the same control that loads each bnext bit
+		SigSpec bq, brst;
+		for (auto w : wbits) {
+			Cell *found = nullptr;
+			int idx = -1;
+			SigBit ws = sigmap(w);
+			for (auto cell : module->cells()) {
+				if (!cell->is_builtin_ff())
+					continue;
+				FfData f(nullptr, cell);
+				SigSpec d = sigmap(f.sig_d);
+				for (int k = 0; k < GetSize(d); k++)
+					if (d[k] == ws && same_ctl(cell)) {
+						found = cell;
+						idx = k;
+						break;
+					}
+				if (found)
+					break;
+			}
+			if (!found)
+				return false;
+			FfData f(nullptr, found);
+			bq.append(sigmap(f.sig_q[idx]));
+			bff.push_back(std::make_pair(found, idx));
+			if (f.has_arst)
+				brst.append(f.val_arst[idx]);
+			else if (f.has_srst)
+				brst.append(f.val_srst[idx]);
+		}
+		// comb cone of `outs` back to (not through) flops and `stop` bits
+		auto cone_of = [&](const SigSpec &outs, const pool<SigBit> &stop, pool<Cell *> &cone) {
+			std::vector<SigBit> work;
+			pool<SigBit> seen;
+			for (auto b : outs)
+				if (b.wire && !stop.count(b) && seen.insert(b).second)
+					work.push_back(b);
+			while (!work.empty()) {
+				SigBit b = work.back();
+				work.pop_back();
+				auto dit = drivers.find(b);
+				if (dit == drivers.end())
+					continue;
+				Cell *drv = dit->second.first;
+				if (drv->is_builtin_ff() || drv->type.in(ID($dl), ID($dlatch)))
+					continue;
+				if (!cone.insert(drv).second)
+					continue;
+				if (GetSize(cone) > 2000) {
+					bound_hits++;
+					return false;
+				}
+				for (auto &conn : drv->connections())
+					if (drv->input(conn.first))
+						for (auto ib : sigmap(conn.second))
+							if (ib.wire && !stop.count(ib) && seen.insert(ib).second)
+								work.push_back(ib);
+			}
+			return true;
+		};
+		SigSpec ws;
+		for (auto w : wbits)
+			ws.append(sigmap(w));
+		// reset consistency: G's reset value = encoder(B's reset value)
+		if (ref.has_arst || ref.has_srst) {
+			if (GetSize(grst) != GetSize(gd) || GetSize(brst) != n || !grst.is_fully_const() || !brst.is_fully_const())
+				return false;
+			pool<SigBit> stop;
+			for (auto b : ws)
+				stop.insert(b);
+			pool<Cell *> enc;
+			if (!cone_of(gd, stop, enc))
+				return false;
+			ezSatPtr ez;
+			SatGen satgen(ez.get(), &sigmap);
+			for (Cell *c : enc)
+				if (!satgen.importCell(c))
+					return false;
+			std::vector<int> wv = satgen.importSigSpec(ws), gv = satgen.importSigSpec(gd);
+			std::vector<int> wr = satgen.importSigSpec(brst), gr = satgen.importSigSpec(grst);
+			if (ez->solve(ez->vec_eq(wv, wr), ez->NOT(ez->vec_eq(gv, gr))))
+				return false;
+		}
+		// step: bnext - B.Q in {0, +1, -1} for every state and input
+		pool<Cell *> cone;
+		if (!cone_of(ws, pool<SigBit>(), cone))
+			return false;
+		ezSatPtr ez;
+		SatGen satgen(ez.get(), &sigmap);
+		for (Cell *c : cone)
+			if (!satgen.importCell(c))
+				return false;
+		std::vector<int> qv = satgen.importSigSpec(bq), dv = satgen.importSigSpec(ws);
+		std::vector<int> one = ez->vec_const_unsigned(1, n);
+		int same = ez->vec_eq(dv, qv);
+		int up = ez->vec_eq(dv, ez->vec_add(qv, one));
+		int down = ez->vec_eq(dv, ez->vec_sub(qv, one));
+		return !ez->solve(ez->NOT(ez->OR(same, ez->OR(up, down))));
+	}
+
+	bool gray_step_ok(std::vector<SigBit> wbits, const std::vector<SigBit> *gbits = nullptr)
 	{
 		int n = GetSize(wbits);
 		if (n < 1)
@@ -1292,6 +1686,11 @@ struct CdcAnalyzer
 		for (int i = 1; i < n; i++)
 			if (wbits[i].wire != wbits[0].wire || wbits[i].offset != wbits[i - 1].offset + 1)
 				return false;
+		for (auto b : wbits) {
+			auto dit = drivers.find(sigmap(b));
+			if (dit == drivers.end() || !dit->second.first->is_builtin_ff())
+				return gbits != nullptr && gray_next_step_ok(wbits, *gbits);
+		}
 		SigSpec q, dsig;
 		for (auto b : wbits) {
 			auto dit = drivers.find(sigmap(b));
@@ -1684,9 +2083,9 @@ struct CdcAnalyzer
 						"unsynchronized-bus" : "unsynchronized-bit";
 				std::string oblig;
 				SigBit qen, qsrc;
-				bool qinv = false;
-				if (!async_declared(c.srcs, c.dst) && qd_split(c, qen, qinv, qsrc) &&
-						qd_enable_ok(qen, c.dst, sync_outs)) {
+				bool qinv = false, qcone = false;
+				if (!async_declared(c.srcs, c.dst) && qd_split(c, qen, qinv, qsrc, qcone) &&
+						qd_enable_ok(qen, c.dst, sync_outs, qcone ? 2 : 0)) {
 					// shape only: stays an ERROR until the obligation is proved
 					cls = "qualified-data-unproved";
 					auto key = std::make_tuple(c.ffcell, qen, qinv);
@@ -1699,9 +2098,19 @@ struct CdcAnalyzer
 						o.pol_clk = cf.pol_clk;
 						o.en = qen;
 						o.en_inv = qinv;
+						o.cone = qcone;
+						if (cf.has_arst && GetSize(cf.sig_arst) == 1) {
+							o.has_arst = true;
+							o.pol_arst = cf.pol_arst;
+							o.arst = sigmap(cf.sig_arst[0]);
+						}
+						o.sd = *c.srcs.begin();
+						o.dd = c.dst;
 						it = qd_index.emplace(key, GetSize(qd_obligs)).first;
 						qd_obligs.push_back(o);
 					}
+					if (qd_obligs[it->second].cone != qcone)
+						qd_obligs[it->second].dropped = true;	// mixed shapes: not handled
 					qd_obligs[it->second].src.append(qsrc);
 					oblig = qd_obligs[it->second].name;
 				}
@@ -1832,7 +2241,7 @@ struct CdcAnalyzer
 						std::vector<SigBit> dbits, wbits;
 						for (auto &c : comp)
 							dbits.push_back(c.dbit);
-						comp_step[it.first] = gray_encoder(dbits, -1, &wbits) && gray_step_ok(wbits);
+						comp_step[it.first] = gray_encoder(dbits, -1, &wbits) && gray_step_ok(wbits, &dbits);
 					}
 				}
 				for (int a = 0; a < n; a++) {
@@ -1852,6 +2261,41 @@ struct CdcAnalyzer
 				}
 			}
 		}
+
+		// FIFO reads (fifo, 2026-11-30): the interleaved proof model samples
+		// a multi-bit pointer coherently (no metastability), so the read
+		// obligation alone would pass a binary pointer or a first-stage
+		// compare.  A FIFO read stays a candidate only if every other
+		// crossing between its two domains, in either direction, came out
+		// OK (reset-cdc and other qualified-data candidates aside);
+		// otherwise it reverts to a plain unsynchronized crossing.
+		for (auto &o : qd_obligs) {
+			if (!o.cone || o.dropped)
+				continue;
+			std::string a = domain_names[o.sd], b = domain_names[o.dd];
+			for (auto &f : findings) {
+				if (f.severity == "OK" || !f.obligation.empty() || f.cls == "reset-cdc")
+					continue;
+				if ((f.src == a && f.dst == b) || (f.src == b && f.dst == a)) {
+					log("  FIFO read %s not a candidate: %s %s on %s (%s -> %s)\n", o.name.c_str(),
+							f.severity.c_str(), f.cls.c_str(), f.bit.c_str(), f.src.c_str(), f.dst.c_str());
+					o.dropped = true;
+					break;
+				}
+			}
+		}
+		for (auto &o : qd_obligs)
+			if (o.dropped) {
+				int n = 0;
+				for (auto &f : findings)
+					if (f.obligation == o.name)
+						n++;
+				for (auto &f : findings)
+					if (f.obligation == o.name) {
+						f.cls = n > 1 ? "unsynchronized-bus" : "unsynchronized-bit";
+						f.obligation = "";
+					}
+			}
 
 		std::sort(findings.begin(), findings.end(), [](const CdcFinding &a, const CdcFinding &b) {
 			if (a.cell != b.cell)
@@ -2055,8 +2499,16 @@ struct CdcPass : public Pass {
 		log("                                 unless an enable built only from destination\n");
 		log("                                 flops, including a synchronizer output from\n");
 		log("                                 the data's source domain, is set (handshake /\n");
-		log("                                 MCP shape).  The shape is not proof: data\n");
-		log("                                 stability is an obligation (-obligations).\n");
+		log("                                 MCP shape), or an async-FIFO read: the\n");
+		log("                                 captured word is a read multiplexer over\n");
+		log("                                 source-domain storage flops addressed by\n");
+		log("                                 destination flops, the enable may pass\n");
+		log("                                 through registered destination flags, and\n");
+		log("                                 every other crossing between the two\n");
+		log("                                 domains (both ways) must be OK (a binary or\n");
+		log("                                 unverified Gray pointer reverts it to\n");
+		log("                                 unsynchronized-bus).  The shape is not proof:\n");
+		log("                                 data stability is an obligation (-obligations).\n");
 		log("  - async-declared     (WARNING) unsynchronized crossing between clocks\n");
 		log("                                 declared asynchronous or false-pathed via\n");
 		log("                                 read_sdc constraints: waived, kept visible\n");
@@ -2111,7 +2563,8 @@ struct CdcPass : public Pass {
 		log("    -reset-quiet\n");
 		log("        with -obligations: tie every primary input that drives a flop reset\n");
 		log("        to its inactive level and start the flops it resets at their reset\n");
-		log("        value (out of reset, never reset again).\n");
+		log("        value (out of reset, never reset again).  Without it the resets stay\n");
+		log("        free, but those flops still start at their reset value (power-on reset).\n");
 		log("        This changes the design (proof use only).  Proving the obligations\n");
 		log("        both without and with it separates a protocol bug from a reset that\n");
 		log("        aborts a transfer (conformance/cdc_prove.py does both).\n");

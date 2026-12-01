@@ -1,0 +1,89 @@
+# fifo (2026-11-30): async-FIFO read data.  rdata_b is captured from a read multiplexer over clk_a storage
+# (memory_map'd), addressed by clk_b flops, enabled by a registered empty flag computed from the synchronized
+# Gray write pointer.  It becomes a qualified-data candidate (obligation: the selected storage word, under the
+# read address of the step before the capture edge, is unchanged in the window); Cummings-form Gray pointers
+# (gray register loaded from bin2gray(next binary)) are verified to step by one bit.  Proof of the safe twin
+# needs rIC3 (conformance/cdc_prove.py; native ic3 does not converge here), so only the disproof is pinned.
+read_verilog -sv cdc_fifo.sv
+design -save src
+
+# safe base: both pointer buses gray-bus OK, rdata a candidate with one obligation
+chparam -set OVW 0 fp
+hierarchy -top fp
+proc
+flatten
+memory_map
+opt_clean
+logger -expect log "OK: +gray-bus +clk_a -> clk_b" 3
+logger -expect log "OK: +gray-bus +clk_b -> clk_a" 3
+logger -expect log "ERROR: +qualified-data-unproved +clk_a -> clk_b" 2
+logger -expect log "added obligation cdc_qd_0 \(2 data bits, FIFO read mux of" 1
+cdc -obligations
+logger -check-expected
+select -assert-count 1 fp/a:cdc_obligation
+
+# writer ignores full: the slot being read is overwritten -> the obligation fails within 20 steps
+design -load src
+chparam -set OVW 1 fp
+hierarchy -top fp
+proc
+flatten
+memory_map
+opt_clean
+cdc -obligations
+select -assert-count 1 fp/a:cdc_obligation
+clk2fflogic
+opt_clean
+sat -seq 20 -prove-asserts -set-init-zero -falsify fp
+
+# binary pointer through the 2FF sync: not Gray -> the read is no candidate
+design -load src
+chparam -set BIN 1 fp
+hierarchy -top fp
+proc
+flatten
+memory_map
+opt_clean
+logger -expect log "FIFO read cdc_qd_0 not a candidate" 1
+cdc -obligations
+logger -check-expected
+select -assert-none fp/a:cdc_obligation
+
+# Gray reset value not bin2gray of the binary reset value: unverified, no candidate
+design -load src
+chparam -set RSTBAD 1 fp
+hierarchy -top fp
+proc
+flatten
+memory_map
+opt_clean
+logger -expect log "WARNING: +gray-bus-unverified +clk_a -> clk_b" 3
+logger -expect log "FIFO read cdc_qd_0 not a candidate" 1
+cdc -obligations
+logger -check-expected
+select -assert-none fp/a:cdc_obligation
+
+# binary counter steps by 2: not a one-bit Gray step, unverified, no candidate
+design -load src
+chparam -set STEP2 1 fp
+hierarchy -top fp
+proc
+flatten
+memory_map
+opt_clean
+logger -expect log "WARNING: +gray-bus-unverified +clk_a -> clk_b" 3
+logger -expect log "FIFO read cdc_qd_0 not a candidate" 1
+cdc -obligations
+logger -check-expected
+select -assert-none fp/a:cdc_obligation
+
+# empty computed from the FIRST synchronizer stage: no candidate
+design -load src
+chparam -set FIRST 1 fp
+hierarchy -top fp
+proc
+flatten
+memory_map
+opt_clean
+cdc -obligations
+select -assert-none fp/a:cdc_obligation

@@ -66,7 +66,6 @@ logger -expect log "ERROR: +qualified-data-unproved +clk_a -> clk_b" 8
 cdc -obligations qd_safe
 logger -check-expected
 select -assert-count 1 qd_safe/a:cdc_obligation
-async2sync
 clk2fflogic qd_safe
 opt_clean
 logger -expect log "ic3: cdc_qd_0: proved" 1
@@ -76,7 +75,6 @@ logger -check-expected
 design -load qd
 cdc -obligations qd_unsafe
 select -assert-count 1 qd_unsafe/a:cdc_obligation
-async2sync
 clk2fflogic qd_unsafe
 opt_clean
 logger -expect log "ic3: cdc_qd_0: disproved" 1
@@ -91,7 +89,7 @@ select -assert-none qd_rawreq/a:cdc_obligation
 
 # reset-abort split (2026-11-24): with independent async resets per domain the obligation is disproved
 # (a reset of one side mid-transfer), and proved under -reset-quiet (resets tied inactive, flops start at
-# their reset value).  conformance/cdc_prove.py reports that combination as WARNING qualified-data-reset-abort.
+# their reset value).  conformance/cdc_prove.py reports that combination as ERROR qualified-data-reset-abort.
 design -reset
 read_verilog -sv <<EOT
 module qd_rst(input clk_a, input clk_b, input rst_a_n, input rst_b_n, input go, input [7:0] din, output [7:0] q);
@@ -122,7 +120,6 @@ design -save rq
 
 # resets free: a reset of one side mid-transfer lets the next request change data_a while clk_b captures it
 cdc -obligations qd_rst
-async2sync
 clk2fflogic qd_rst
 opt_clean
 logger -expect log "ic3: cdc_qd_0: disproved" 1
@@ -135,7 +132,6 @@ logger -expect log "tied inactive, its flops start at their reset value" 2
 cdc -obligations -reset-quiet qd_rst
 logger -check-expected
 select -assert-count 2 qd_rst/w:rst_a_n qd_rst/w:rst_b_n %co
-async2sync
 clk2fflogic qd_rst
 opt_clean
 logger -expect log "ic3: cdc_qd_0: proved" 1

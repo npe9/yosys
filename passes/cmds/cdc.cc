@@ -97,6 +97,8 @@ struct CdcAnalyzer
 	// bounded searches that gave up (their fallback is the conservative
 	// answer: not held / not a clock path / not Gray); reported per module
 	int bound_hits = 0;
+	// primary inputs met in the last FIFO-read enable cone (assumed dst-domain)
+	pool<SigBit> qd_en_inputs;
 
 	CdcAnalyzer(Module *module) : module(module), sigmap(module) { }
 
@@ -260,13 +262,17 @@ struct CdcAnalyzer
 	// ff_depth > 0 (FIFO reads only): the cone may also pass through up to
 	// ff_depth levels of destination-domain flops (a registered empty flag
 	// computed from a synchronized pointer); every flop on the way must be
-	// of the destination domain, so a raw foreign pointer still disqualifies
+	// of the destination domain, so a raw foreign pointer still disqualifies;
+	// a primary input there is ASSUMED to be launched by the destination
+	// clock (recorded in qd_en_inputs, reported as a warning): the proof
+	// leaves it free, so only the input's own metastability is assumed away
 	bool qd_enable_ok(SigBit en, int d_ff, const pool<SigBit> &sync_outs, int ff_depth = 0)
 	{
 		pool<SigBit> seen;
 		std::vector<SigBit> work;
 		dict<SigBit, int> depth;
 		bool found = false;
+		qd_en_inputs.clear();
 		if (!en.wire)
 			return false;
 		work.push_back(en);
@@ -282,8 +288,12 @@ struct CdcAnalyzer
 			int dep = depth.at(b, 0);
 			if (!b.wire)
 				continue;
-			if (b.wire->port_input)
-				return false;
+			if (b.wire->port_input) {
+				if (ff_depth == 0)
+					return false;
+				qd_en_inputs.insert(b);
+				continue;
+			}
 			auto dit = drivers.find(b);
 			if (dit == drivers.end())
 				return false;
@@ -2106,6 +2116,18 @@ struct CdcAnalyzer
 						}
 						o.sd = *c.srcs.begin();
 						o.dd = c.dst;
+						if (!qd_en_inputs.empty()) {
+							pool<std::string> names;
+							for (auto ib : qd_en_inputs)
+								names.insert(log_id(ib.wire->name));
+							std::vector<std::string> nv(names.begin(), names.end());
+							std::sort(nv.begin(), nv.end());
+							std::string nl;
+							for (auto &n : nv)
+								nl += (nl.empty() ? "" : ", ") + n;
+							log_warning("cdc: module %s: FIFO read %s: enable depends on input port(s) %s, assumed launched by the %s clock (not checked).\n",
+									log_id(module), o.name.c_str(), nl.c_str(), domain_names[c.dst].c_str());
+						}
 						it = qd_index.emplace(key, GetSize(qd_obligs)).first;
 						qd_obligs.push_back(o);
 					}
@@ -2503,7 +2525,10 @@ struct CdcPass : public Pass {
 		log("                                 captured word is a read multiplexer over\n");
 		log("                                 source-domain storage flops addressed by\n");
 		log("                                 destination flops, the enable may pass\n");
-		log("                                 through registered destination flags, and\n");
+		log("                                 through registered destination flags (a\n");
+		log("                                 primary input in it, e.g. a read request, is\n");
+		log("                                 assumed launched by the destination clock,\n");
+		log("                                 with a warning; the proof leaves it free), and\n");
 		log("                                 every other crossing between the two\n");
 		log("                                 domains (both ways) must be OK (a binary or\n");
 		log("                                 unverified Gray pointer reverts it to\n");

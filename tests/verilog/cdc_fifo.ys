@@ -77,6 +77,35 @@ cdc -obligations
 logger -check-expected
 select -assert-none fp/a:cdc_obligation
 
+# read gated by a registered request input (rd_req): the input is assumed to be launched by clk_b
+# (warning), the read is still a candidate; with the writer ignoring full the obligation still fails
+design -load src
+chparam -set REQ 1 fp
+hierarchy -top fp
+proc
+flatten
+memory_map
+opt_clean
+logger -expect warning "FIFO read cdc_qd_0: enable depends on input port\(s\) rd_req, assumed launched by the clk_b clock" 1
+logger -expect log "added obligation cdc_qd_0 \(2 data bits, FIFO read mux of" 1
+cdc -obligations
+logger -check-expected
+select -assert-count 1 fp/a:cdc_obligation
+
+design -load src
+chparam -set REQ 1 fp
+chparam -set OVW 1 fp
+hierarchy -top fp
+proc
+flatten
+memory_map
+opt_clean
+cdc -obligations
+select -assert-count 1 fp/a:cdc_obligation
+clk2fflogic
+opt_clean
+sat -seq 20 -prove-asserts -set-init-zero -falsify fp
+
 # empty computed from the FIRST synchronizer stage: no candidate
 design -load src
 chparam -set FIRST 1 fp

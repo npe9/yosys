@@ -1924,8 +1924,11 @@ struct CdcAnalyzer
 		// every chain stage from the second on is a synchronized copy of
 		// bit k: a pass-through register after the second stage (e.g. one
 		// bit of a registered decode, val[3] <= s2[3]) extends the chain
-		// for that bit alone, so the logic may read any of them (cdc7)
-		dict<SigBit, int> qidx;
+		// for that bit alone, so the logic may read any of them (cdc7);
+		// every bit one decoder or compare consumes must come from the SAME
+		// stage (qstage): stages are samples of different clk cycles, and a
+		// mix can decode to a value outside old..new
+		dict<SigBit, int> qidx, qstage;
 		pool<Cell *> xorpool;
 		for (int k = 0; k < n; k++) {
 			auto chain = sync_chain(comp[k].ffcell, comp[k].qidx, comp[k].dst);
@@ -1940,6 +1943,7 @@ struct CdcAnalyzer
 				if (qidx.count(qb) && qidx.at(qb) != k)
 					return false;
 				qidx[qb] = k;
+				qstage[qb] = s;
 				pool<Cell *> comb;
 				pool<std::pair<Cell *, int>> sinks;
 				q_cone(st, chain[s].second, comb, sinks);
@@ -1965,6 +1969,7 @@ struct CdcAnalyzer
 			}
 		}
 		long nodes = 0;
+		int stage = -1;
 		std::function<bool(SigBit, std::vector<char> &, int)> dfs = [&](SigBit prefy, std::vector<char> &used, int depth) {
 			if (++nodes > 100000) {
 				bound_hits++;
@@ -1974,9 +1979,9 @@ struct CdcAnalyzer
 				return true;
 			for (auto &cd : cands) {
 				int qi = -1;
-				if (cd.p == prefy && qidx.count(cd.q))
+				if (cd.p == prefy && qidx.count(cd.q) && qstage[cd.q] == stage)
 					qi = qidx[cd.q];
-				else if (cd.q == prefy && qidx.count(cd.p))
+				else if (cd.q == prefy && qidx.count(cd.p) && qstage[cd.p] == stage)
 					qi = qidx[cd.p];
 				else
 					continue;
@@ -1990,8 +1995,9 @@ struct CdcAnalyzer
 			return false;
 		};
 		for (auto &cd : cands) {
-			if (!qidx.count(cd.p) || !qidx.count(cd.q) || qidx[cd.p] == qidx[cd.q])
+			if (!qidx.count(cd.p) || !qidx.count(cd.q) || qidx[cd.p] == qidx[cd.q] || qstage[cd.p] != qstage[cd.q])
 				continue;
+			stage = qstage[cd.p];
 			std::vector<char> used(n, 0);
 			used[qidx[cd.p]] = 1;
 			used[qidx[cd.q]] = 1;
@@ -2017,8 +2023,11 @@ struct CdcAnalyzer
 		// every chain stage from the second on is a synchronized copy of
 		// bit k: a pass-through register after the second stage (e.g. one
 		// bit of a registered decode, val[3] <= s2[3]) extends the chain
-		// for that bit alone, so the logic may read any of them (cdc7)
-		dict<SigBit, int> qidx;
+		// for that bit alone, so the logic may read any of them (cdc7);
+		// every bit one decoder or compare consumes must come from the SAME
+		// stage (qstage): stages are samples of different clk cycles, and a
+		// mix can decode to a value outside old..new
+		dict<SigBit, int> qidx, qstage;
 		pool<Cell *> eqpool;
 		for (int k = 0; k < n; k++) {
 			auto chain = sync_chain(comp[k].ffcell, comp[k].qidx, comp[k].dst);
@@ -2033,6 +2042,7 @@ struct CdcAnalyzer
 				if (qidx.count(qb) && qidx.at(qb) != k)
 					return false;
 				qidx[qb] = k;
+				qstage[qb] = s;
 				pool<Cell *> comb;
 				pool<std::pair<Cell *, int>> sinks;
 				q_cone(st, chain[s].second, comb, sinks);
@@ -2047,11 +2057,14 @@ struct CdcAnalyzer
 		// Resolve one synced-side operand bit back through up to 4 hops of
 		// single-bit inverters to a synced tail Q bit; returns its component
 		// index or -1.  A direct (uninverted) tail Q bit resolves in 0 hops.
+		int last_stage = -1;
 		auto resolve_q = [&](SigBit bit) -> int {
 			for (int hop = 0; hop < 4; hop++) {
 				auto qit = qidx.find(bit);
-				if (qit != qidx.end())
+				if (qit != qidx.end()) {
+					last_stage = qstage[bit];
 					return qit->second;
+				}
 				auto dit = drivers.find(bit);
 				if (dit == drivers.end())
 					return -1;
@@ -2078,7 +2091,10 @@ struct CdcAnalyzer
 					return -1;
 				bit = sigmap(nxt);
 			}
-			return qidx.count(bit) ? qidx[bit] : -1;
+			if (!qidx.count(bit))
+				return -1;
+			last_stage = qstage[bit];
+			return qidx[bit];
 		};
 
 		for (Cell *eq : eqpool) {
@@ -2091,9 +2107,12 @@ struct CdcAnalyzer
 				SigSpec local = side ? a : b;
 				std::vector<char> used(n, 0);
 				bool sok = true;
+				int stage0 = -1;
 				for (int i = 0; i < n; i++) {
 					int qi = resolve_q(sigmap(synced[i]));
-					if (qi < 0 || used[qi]) {
+					if (qi >= 0 && i == 0)
+						stage0 = last_stage;
+					if (qi < 0 || used[qi] || last_stage != stage0) {
 						sok = false;
 						break;
 					}

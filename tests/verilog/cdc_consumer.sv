@@ -27,8 +27,9 @@ module c7_gray #(parameter STEP2 = 0, BADG2B = 0) (
 endmodule
 
 // D: registered Gray of a binary counter, per-bit registered decode
-// (cnt_b[4] <= s2_b[4] extends that bit's synchronizer chain)
-module c7_dec #(parameter BIN = 0) (
+// (cnt_b[4] <= s2_b[4] extends that bit's synchronizer chain); MIX = 1:
+// bit 0 reads the stage-3 MSB with stage-2 bits (two clk_b cycles mixed)
+module c7_dec #(parameter BIN = 0, MIX = 0) (
   input  logic       clk_a, clk_b, rst_a_n, rst_b_n, en,
   output logic [4:0] cnt_b
 );
@@ -48,7 +49,7 @@ module c7_dec #(parameter BIN = 0) (
       cnt_b[3] <= s2_b[4] ^ s2_b[3];
       cnt_b[2] <= s2_b[4] ^ s2_b[3] ^ s2_b[2];
       cnt_b[1] <= s2_b[4] ^ s2_b[3] ^ s2_b[2] ^ s2_b[1];
-      cnt_b[0] <= s2_b[4] ^ s2_b[3] ^ s2_b[2] ^ s2_b[1] ^ s2_b[0];
+      cnt_b[0] <= (MIX ? cnt_b[4] : s2_b[4]) ^ s2_b[3] ^ s2_b[2] ^ s2_b[1] ^ s2_b[0];
     end
 endmodule
 

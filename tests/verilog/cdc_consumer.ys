@@ -61,6 +61,18 @@ logger -expect log "WARNING: +synced-bus +clk_a -> clk_b" 5
 cdc -obligations
 logger -check-expected
 
+# D negative: a decode that mixes stages (cnt_b[4] with s2_b[3:0]) is not a Gray decode
+design -load src
+chparam -set MIX 1 c7_dec
+hierarchy -top c7_dec
+proc
+flatten
+memory_map
+opt_clean
+logger -expect log "WARNING: +synced-bus +clk_a -> clk_b" 5
+cdc -obligations
+logger -check-expected
+
 # B: acc + word and err | (word != exp): one obligation per capture register, on the read word
 design -load src
 hierarchy -top c7_fifo
@@ -72,6 +84,10 @@ logger -expect log "added obligation cdc_qd_[01] \(8 data bits, FIFO read mux of
 cdc -obligations
 logger -check-expected
 select -assert-count 2 c7_fifo/a:cdc_obligation
+# control for the late-write case below: the safe FIFO has no counterexample in 20 steps
+clk2fflogic
+opt_clean
+sat -seq 20 -prove-asserts -set-init-zero -verify c7_fifo
 
 # B negative: a raw clk_a register in the sum: no candidate
 design -load src

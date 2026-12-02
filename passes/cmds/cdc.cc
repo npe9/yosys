@@ -1228,6 +1228,112 @@ struct CdcAnalyzer
 		return "";
 	}
 
+	// ---------------- reset synchronizer errors (cdc8) ----------------
+	//
+	// reset-glitch: an async reset net decoded combinationally from two or
+	// more flop outputs launched by ONE clock.  Those bits can change on
+	// the same edge, so the decode can glitch, and an async reset acts on
+	// a glitch at once (assert needs no clock).  The cone is walked
+	// through every combinational cell (bitwise cells per bit, others all
+	// inputs) down to flop Qs, ports and constants.  A cone mixing at most
+	// one flop bit per clock with ports (por_n & ~sw_rst_q) is not
+	// flagged: a single input change through an AND/OR is hazard-free.
+	// Reconvergence of one bit through logic is not detected.
+	// Returns the launching domain(s) of the offending leaves, or empty.
+	std::set<int> reset_glitch_domains(SigBit arst)
+	{
+		std::set<int> bad;
+		dict<int, pool<SigBit>> leaves;
+		pool<SigBit> seen;
+		std::vector<SigBit> work = {sigmap(arst)};
+		bool overflow = false;
+		while (!work.empty()) {
+			SigBit bit = work.back();
+			work.pop_back();
+			if (!bit.wire || !seen.insert(bit).second)
+				continue;
+			if (GetSize(seen) > 4096) {
+				overflow = true;
+				break;
+			}
+			auto dit = drivers.find(bit);
+			if (dit == drivers.end())
+				continue;	// port / undriven: not a flop leaf
+			Cell *drv = dit->second.first;
+			int yidx = dit->second.second;
+			if (drv->is_builtin_ff()) {
+				int d = ff_domain(drv);
+				if (d >= 0)
+					leaves[d].insert(bit);
+				continue;
+			}
+			if (is_formal(drv) || !yosys_celltypes.cell_known(drv->type))
+				continue;
+			bool bitwise = drv->type.in(ID($not), ID($pos), ID($buf), ID($and), ID($or),
+					ID($xor), ID($xnor), ID($mux), ID($bwmux));
+			for (auto &conn : drv->connections()) {
+				if (!drv->input(conn.first))
+					continue;
+				SigSpec in = sigmap(conn.second);
+				if (bitwise && conn.first != ID::S) {
+					if (yidx >= 0 && yidx < GetSize(in))
+						work.push_back(in[yidx]);
+				} else if (drv->type == ID($bwmux) && conn.first == ID::S) {
+					if (yidx >= 0 && yidx < GetSize(in))
+						work.push_back(in[yidx]);
+				} else
+					for (auto b : in)
+						work.push_back(b);
+			}
+		}
+		for (auto &it : leaves)
+			if (GetSize(it.second) >= 2)
+				bad.insert(it.first);
+		if (overflow && bad.empty())
+			bad.insert(-1);	// cone too large to judge: refuse the OK
+		return bad;
+	}
+
+	// reset-sync-oneflop: the async reset net (through inverters) is the Q
+	// of a flop H in the SAME domain whose D is a constant c and whose
+	// async reset value is !c -- the head of a reset synchronizer -- and
+	// H's own async reset comes from a foreign domain or an input port.
+	// H's Q goes metastable when that reset deasserts near a clock edge,
+	// and the consumers' reset tree then deasserts at an unknown time: one
+	// stage is not a synchronizer.  A chain's later stages have D = Q, so
+	// tapping a 2+ chain at its head is the same error.  On a match, srcs
+	// is set to the raw reset's source description.
+	bool reset_oneflop(int d_ff, Cell *cell, SigBit arst, std::string &srcs)
+	{
+		SigBit base = arst_base(arst);
+		auto dit = drivers.find(base);
+		if (dit == drivers.end())
+			return false;
+		Cell *h = dit->second.first;
+		int hi = dit->second.second;
+		if (h == cell || !h->is_builtin_ff() || ff_domain(h) != d_ff)
+			return false;
+		FfData hf(nullptr, h);
+		if (!hf.has_clk || !hf.has_arst || GetSize(hf.sig_arst) != 1 || hi < 0 || hi >= hf.width)
+			return false;
+		SigSpec hd = sigmap(hf.sig_d);
+		if (hd[hi].wire || (hd[hi].data != RTLIL::S0 && hd[hi].data != RTLIL::S1))
+			return false;
+		if (GetSize(hf.val_arst) <= hi || hf.val_arst[hi] != (hd[hi].data == RTLIL::S1 ? RTLIL::S0 : RTLIL::S1))
+			return false;
+		SigBit hr = sigmap(hf.sig_arst[0]);
+		std::set<int> foreign;
+		for (int d : bit_domains(hr))
+			if (d != d_ff && family_of(d) != family_of(d_ff))
+				foreign.insert(d);
+		SigBit hb = arst_base(hr);
+		bool external = foreign.empty() && hb.wire && hb.wire->port_input && domain_clks[d_ff] != hb;
+		if (foreign.empty() && !external)
+			return false;
+		srcs = foreign.empty() ? "(external)" : join_domains(foreign);
+		return true;
+	}
+
 	// ---------------- SDC pairing (read_sdc scratchpad data) ----------------
 	//
 	// When read_sdc has stored constraints on the design scratchpad, clock
@@ -2221,7 +2327,18 @@ struct CdcAnalyzer
 				bool external = foreign.empty() && bit.wire && bit.wire->port_input &&
 						domain_clks[d_ff] != bit;
 				std::string cls = reset_class(d_ff, cell, bit);
-				if (!foreign.empty() || external) {
+				std::set<int> glitch = reset_glitch_domains(bit);
+				std::string osrcs;
+				if (!glitch.empty()) {
+					// checked first: a glitch-decoded reset is never OK,
+					// even when it feeds a well-formed synchronizer
+					findings.push_back({"ERROR", "reset-glitch",
+							glitch.count(-1) ? std::string("(cone too large)") : join_domains(glitch),
+							domain_names[d_ff], bit_name(bit), cname});
+				} else if (reset_oneflop(d_ff, cell, bit, osrcs)) {
+					findings.push_back({"ERROR", "reset-sync-oneflop", osrcs,
+							domain_names[d_ff], bit_name(bit), cname});
+				} else if (!foreign.empty() || external) {
 					std::string srcs = foreign.empty() ? "(external)" : join_domains(foreign);
 					if (cls.empty())
 						findings.push_back({"WARNING", "reset-cdc", srcs,
@@ -2480,7 +2597,7 @@ struct CdcAnalyzer
 				continue;
 			std::string a = domain_names[o.sd], b = domain_names[o.dd];
 			for (auto &f : findings) {
-				if (f.severity == "OK" || !f.obligation.empty() || f.cls == "reset-cdc")
+				if (f.severity == "OK" || !f.obligation.empty() || f.cls.compare(0, 6, "reset-") == 0)
 					continue;
 				if ((f.src == a && f.dst == b) || (f.src == b && f.dst == a)) {
 					log("  FIFO read %s not a candidate: %s %s on %s (%s -> %s)\n", o.name.c_str(),
@@ -2690,6 +2807,15 @@ struct CdcPass : public Pass {
 		log("                                 D tied to c, every stage resets to !c\n");
 		log("  - reset-sync-deassert (OK)     async reset driven by a reset synchronizer\n");
 		log("                                 tail in the destination domain\n");
+		log("  - reset-sync-oneflop (ERROR)   async reset driven (through inverters) by\n");
+		log("                                 a single same-domain flop with D tied to c,\n");
+		log("                                 reset to !c by a foreign or external reset:\n");
+		log("                                 a one-stage reset synchronizer, or a 2+\n");
+		log("                                 chain tapped at its first stage\n");
+		log("  - reset-glitch       (ERROR)   async reset decoded combinationally from 2+\n");
+		log("                                 flop bits launched by one clock: the decode\n");
+		log("                                 can glitch and the glitch resets at once\n");
+		log("                                 (checked before any reset-sync OK)\n");
 		log("  - gray-bus           (OK)      synced bus whose bits are Gray-coded:\n");
 		log("                                 bin->gray $xor encoder in the source\n");
 		log("                                 domain, and in the destination domain either\n");

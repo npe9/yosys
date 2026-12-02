@@ -1,0 +1,88 @@
+# cdc8 (2026-12-01): one-flop reset synchronizer and glitch-decoded async
+# reset are ERRORs; registered decode, AND with a soft-reset flop and a
+# proper 2-flop sync stay OK.  See cdc_reset_sync.sv.
+read_verilog -sv cdc_reset_sync.sv
+design -save src
+
+design -load src
+hierarchy -top c8_sync2
+proc
+flatten
+opt_clean
+logger -expect log "OK: +reset-sync-stage +\(external\) -> clk" 2
+logger -expect log "OK: +reset-sync-deassert" 1
+logger -expect log "findings: 0 errors" 1
+cdc
+logger -check-expected
+
+design -load src
+hierarchy -top c8_one_port
+proc
+flatten
+opt_clean
+logger -expect log "ERROR: +reset-sync-oneflop +\(external\) -> clk, bit ready" 1
+logger -expect log "findings: 1 errors" 1
+cdc
+logger -check-expected
+
+design -load src
+hierarchy -top c8_one_foreign
+proc
+flatten
+opt_clean
+logger -expect log "ERROR: +reset-sync-oneflop +clk_a -> clk_b, bit hold_b" 1
+logger -expect log "findings: 1 errors" 1
+cdc
+logger -check-expected
+
+design -load src
+hierarchy -top c8_tap1
+proc
+flatten
+opt_clean
+logger -expect log "ERROR: +reset-sync-oneflop +\(external\) -> clk, bit m1 " 1
+logger -expect log "OK: +reset-sync-deassert +\(synchronized\) -> clk, bit m2 " 1
+logger -expect log "findings: 1 errors" 1
+cdc
+logger -check-expected
+
+design -load src
+hierarchy -top c8_dec_comb
+proc
+flatten
+opt_clean
+logger -expect log "ERROR: +reset-glitch +clk_a -> clk_b, bit kill " 2
+logger -expect log "findings: 2 errors" 1
+cdc
+logger -check-expected
+
+design -load src
+hierarchy -top c8_dec_reg
+proc
+flatten
+opt_clean
+logger -expect log "OK: +reset-sync-stage +clk_a -> clk_b, bit kill_q " 2
+logger -expect log "findings: 0 errors" 1
+cdc
+logger -check-expected
+
+design -load src
+hierarchy -top c8_and_soft
+proc
+flatten
+opt_clean
+logger -expect log "OK: +reset-sync-stage +clk_a -> clk_b, bit comb_n " 2
+logger -expect log "findings: 0 errors" 1
+cdc
+logger -check-expected
+
+design -load src
+hierarchy -top c8_dec_after
+proc
+flatten
+opt_clean
+logger -expect log "ERROR: +reset-glitch +clk -> clk, bit lrst_n " 1
+logger -expect log "OK: +reset-sync-stage" 2
+logger -expect log "findings: 1 errors" 1
+cdc
+logger -check-expected

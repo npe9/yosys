@@ -1,0 +1,31 @@
+# cdc9 (2026-12-02): a foreign-domain synchronous reset (or enable) on an
+# $sdff/$dffe (the shape after opt_dff, e.g. after prep) is a control-pin
+# crossing with no D bit; the qualified-data check used to build FfData
+# from its null cell and segfault.  It is reported, never analysed as data.
+read_verilog -sv <<EOT
+module sdff_ctl (input logic clk_a, input logic clk_b, input logic kill_in, input logic v_in,
+                 input logic en_in, input logic w_in, output logic y, output logic z);
+  logic v_a, kill_a, en_a, r1, r2, zz;
+  always_ff @(posedge clk_a) begin v_a <= v_in; kill_a <= kill_in; en_a <= en_in; end
+  always_ff @(posedge clk_b)
+    if (kill_a) begin r1 <= 1'b0; r2 <= 1'b0; end
+    else begin r1 <= v_a; r2 <= r1; end
+  always_ff @(posedge clk_b) if (en_a) zz <= w_in;
+  assign y = r2;
+  assign z = zz;
+endmodule
+EOT
+hierarchy -top sdff_ctl
+proc
+flatten
+opt_clean
+opt_dff
+opt_clean
+select -assert-count 2 t:$sdff
+select -assert-count 1 t:$dffe
+logger -expect log "ERROR: +unsynchronized-bus +clk_a -> clk_b, bit kill_a \(srst\)" 2
+logger -expect log "ERROR: +unsynchronized-bus +clk_a -> clk_b, bit en_a \(ce\)" 1
+logger -expect log "OK: +synchronizer-2ff +clk_a -> clk_b, bit v_a " 1
+logger -expect log "findings: 3 errors" 1
+cdc
+logger -check-expected

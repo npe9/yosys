@@ -66,8 +66,10 @@ struct Crossing {
 	SigBit dbit;	// sigmap'd crossing net: the destination-FF D bit
 	std::string cell;
 	bool synced;
-	Cell *ffcell;
-	int qidx;
+	// the capturing flop and its Q bit; nullptr / -1 for a control-pin
+	// crossing (ce/srst), which has no D bit
+	Cell *ffcell = nullptr;
+	int qidx = -1;
 	// synchronized crossings only: the first (metastable) stage's Q also
 	// feeds something other than the second stage; the crossing D bit is
 	// combinational logic rather than a launch flop's Q
@@ -133,6 +135,8 @@ struct CdcAnalyzer
 		cone = false;
 		srcs = SigSpec();
 		SigBit src;
+		if (c.ffcell == nullptr)
+			return false;
 		FfData ff(nullptr, c.ffcell);
 		if (c.qidx < 0 || c.qidx >= GetSize(ff.sig_q))
 			return false;

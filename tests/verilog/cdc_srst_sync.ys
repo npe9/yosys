@@ -1,0 +1,79 @@
+# cdc9 (2026-12-02): a synchronous reset on synchronizer stages leaves a
+# $mux (constant leg, dst-domain or input select) in front of each stage D.
+# The chain, fanout, comb and Gray checks look through it; a foreign select
+# or a flush mux on an async-reset Gray register is not looked through.
+# Each block asserts the srst muxes are present (the mechanism), then the
+# verdict.  See cdc_srst_sync.sv.
+read_verilog -sv cdc_srst_sync.sv
+design -save src
+
+design -load src
+hierarchy -top c9_low
+proc
+flatten
+opt_clean
+select -assert-count 2 t:$mux
+logger -expect log "OK: +synchronizer-2ff +clk_a -> clk_b, bit v_a " 1
+logger -expect log "findings: 0 errors" 1
+cdc
+logger -check-expected
+
+design -load src
+hierarchy -top c9_wide
+proc
+flatten
+opt_clean
+select -assert-count 1 t:$mux
+logger -expect log "OK: +synchronizer-2ff +clk_a -> clk_b, bit v_a " 1
+logger -expect log "findings: 0 errors" 1
+cdc
+logger -check-expected
+
+design -load src
+hierarchy -top c9_fan
+proc
+flatten
+opt_clean
+logger -expect log "ERROR: +sync-fanout +clk_a -> clk_b, bit v_a " 1
+cdc
+logger -check-expected
+
+design -load src
+hierarchy -top c9_fsel
+proc
+flatten
+opt_clean
+select -assert-count 2 t:$mux
+logger -expect log "ERROR: +unsynchronized-bus +clk_a -> clk_b" 2
+logger -expect log "findings: 2 errors" 1
+cdc
+logger -check-expected
+
+design -load src
+hierarchy -top c9_gray
+proc
+flatten
+opt_clean
+select -assert-min 4 t:$mux
+logger -expect log "OK: +gray-bus +clk_a -> clk_b, bit g_a\[" 4
+logger -expect log "findings: 0 errors" 1
+cdc
+logger -check-expected
+
+design -load src
+hierarchy -top c9_grayrst
+proc
+flatten
+opt_clean
+logger -expect log "WARNING: +gray-bus-unverified +clk_a -> clk_b, bit g_a\[" 4
+cdc
+logger -check-expected
+
+design -load src
+hierarchy -top c9_flush
+proc
+flatten
+opt_clean
+logger -expect log "WARNING: +synced-bus +clk_a -> clk_b, bit g_a\[" 4
+cdc
+logger -check-expected

@@ -63,7 +63,9 @@ struct Crossing {
 	int dst;
 	std::set<int> srcs;
 	std::string bit;
-	SigBit dbit;	// sigmap'd crossing net: the destination-FF D bit
+	// sigmap'd crossing net: the destination-FF D bit, seen through a
+	// destination-side synchronous-reset mux (srst_strip)
+	SigBit dbit;
 	std::string cell;
 	bool synced;
 	// the capturing flop and its Q bit; nullptr / -1 for a control-pin
@@ -1477,9 +1479,130 @@ struct CdcAnalyzer
 		return true;
 	}
 
+	// ---- synchronous reset in front of a flop D (cdc9, 2026-12-02) ----
+	// proc turns `if (srst) q <= C; else q <= d;` into $mux(S=srst, C, d)
+	// in front of q's D (either leg order, C constant).  When the select
+	// carries no domain other than q's own (a q-domain logic cone or primary
+	// inputs only), the mux only forces a known value: what q captures from
+	// another domain is d, and a synchronizer stage with such a reset is
+	// still a stage.  A select from any other domain, or two non-constant
+	// legs (a real data mux), is not looked through.
+	static constexpr int SRST_HOPS = 4;
+
+	// one step: b is bit i of such a mux's Y; out = its non-constant leg
+	bool srst_step(SigBit b, int d_ff, SigBit &out)
+	{
+		auto it = drivers.find(b);
+		if (it == drivers.end() || it->second.first->type != ID($mux))
+			return false;
+		Cell *m = it->second.first;
+		int i = it->second.second;
+		SigSpec a = sigmap(m->getPort(ID::A)), bb = sigmap(m->getPort(ID::B)), s = sigmap(m->getPort(ID::S));
+		if (GetSize(s) != 1 || i < 0 || i >= GetSize(a) || i >= GetSize(bb))
+			return false;
+		for (int d : bit_domains(s[0]))
+			if (d != d_ff)
+				return false;
+		bool ca = a[i].wire == nullptr, cb = bb[i].wire == nullptr;
+		if (ca == cb)
+			return false;
+		out = ca ? bb[i] : a[i];
+		return true;
+	}
+
+	// the net a d_ff-domain flop with D bit b really captures
+	SigBit srst_strip(SigBit b, int d_ff)
+	{
+		for (int hop = 0; hop < SRST_HOPS; hop++) {
+			SigBit n;
+			if (!srst_step(b, d_ff, n))
+				break;
+			b = n;
+		}
+		return b;
+	}
+
+	// Source side (a Gray register's own D): only what opt_dff could fold
+	// into an $sdff is looked through.  A flop that also has an async (or
+	// its own) reset keeps the mux as logic: there it is a functional flush,
+	// and a one-sided flush of a Gray register is a multi-bit jump.
+	SigBit src_strip(Cell *ffc, SigBit d)
+	{
+		FfData f(nullptr, ffc);
+		if (f.has_arst || f.has_srst || f.has_sr || f.has_aload)
+			return d;
+		return srst_strip(d, ff_domain(ffc));
+	}
+
+	// one-hop view for reset-value checks: d = $mux of the srst_step form
+	// with no second srst mux behind it; sel/sel_hi say when the constant
+	// `val` is loaded.  Returns 0 (no srst mux), 1 (this view), -1 (nested).
+	int srst_view(SigBit d, int d_ff, SigBit &data, SigBit &sel, bool &sel_hi, State &val)
+	{
+		SigBit n, n2;
+		if (!srst_step(d, d_ff, n)) {
+			data = d;
+			return 0;
+		}
+		if (srst_step(n, d_ff, n2))
+			return -1;
+		Cell *m = drivers.at(d).first;
+		int i = drivers.at(d).second;
+		SigSpec a = sigmap(m->getPort(ID::A)), b = sigmap(m->getPort(ID::B));
+		sel = sigmap(m->getPort(ID::S))[0];
+		sel_hi = b[i].wire == nullptr;	// Y = S ? B : A
+		val = sel_hi ? b[i].data : a[i].data;
+		data = n;
+		return 1;
+	}
+
+	// cells reading q, looking through such muxes that pass q on as their
+	// selected data leg; `carried` = q plus those mux output bits.  A mux
+	// that also reads q any other way (select, a real data leg) is a reader.
+	void srst_readers(SigBit q, int d_ff, pool<Cell *> &readers, pool<SigBit> &carried)
+	{
+		std::vector<std::pair<SigBit, int>> todo;
+		todo.push_back(std::make_pair(q, 0));
+		carried.insert(q);
+		while (!todo.empty()) {
+			SigBit b = todo.back().first;
+			int depth = todo.back().second;
+			todo.pop_back();
+			auto cit = consumers.find(b);
+			if (cit == consumers.end())
+				continue;
+			for (Cell *c : cit->second) {
+				if (c->type != ID($mux) || depth >= SRST_HOPS) {
+					readers.insert(c);
+					continue;
+				}
+				int uses = 0, through = 0;
+				for (auto &conn : c->connections())
+					if (c->input(conn.first))
+						for (auto x : sigmap(conn.second))
+							if (x == b)
+								uses++;
+				SigSpec y = sigmap(c->getPort(ID::Y));
+				for (auto yb : y) {
+					SigBit n;
+					if (!srst_step(yb, d_ff, n) || n != b)
+						continue;
+					through++;
+					if (!carried.count(yb)) {
+						carried.insert(yb);
+						todo.push_back(std::make_pair(yb, depth + 1));
+					}
+				}
+				if (through < uses)
+					readers.insert(c);
+			}
+		}
+	}
+
 	// Follow the synchronizer chain forward from the crossing FF: collect
 	// consecutive flip-flops of domain d_ff, each Q bit feeding the next D
-	// bit. Returns the chain (crossing FF first, synchronizer tail last);
+	// bit (possibly through a synchronous-reset mux, see srst_step).
+	// Returns the chain (crossing FF first, synchronizer tail last);
 	// 2+ entries mean the crossing is synchronized.
 	std::vector<std::pair<Cell *, int>> sync_chain(Cell *cell, int qidx, int d_ff)
 	{
@@ -1496,12 +1619,12 @@ struct CdcAnalyzer
 				break;
 			SigBit cur = sigmap(cur_ff.sig_q[cur_idx]);
 
-			auto cit = consumers.find(cur);
-			if (cit == consumers.end())
-				break;
+			pool<Cell *> readers;
+			pool<SigBit> carried;
+			srst_readers(cur, d_ff, readers, carried);
 
 			std::vector<std::pair<Cell *, int>> cands;
-			for (Cell *c : cit->second) {
+			for (Cell *c : readers) {
 				if (!c->is_builtin_ff())
 					continue;
 				if (ff_domain(c) != d_ff)
@@ -1509,12 +1632,12 @@ struct CdcAnalyzer
 				FfData g(nullptr, c);
 				SigSpec gd = sigmap(g.sig_d);
 				for (int j = 0; j < GetSize(gd); j++) {
-					if (gd[j] != cur)
+					if (srst_strip(gd[j], d_ff) != cur)
 						continue;
 					if (visited.count(std::make_pair(c, j)))
 						continue;
 					bool pure = true;
-					for (int d : bit_domains(gd[j]))
+					for (int d : bit_domains(srst_strip(gd[j], d_ff)))
 						if (d != d_ff) {
 							pure = false;
 							break;
@@ -1631,7 +1754,9 @@ struct CdcAnalyzer
 					}
 				if (idx < 0 || idx >= GetSize(d))
 					return false;
-				dbit = sigmap(d[idx]);
+				// a register's own synchronous reset is not part of the
+				// encoder (as for an $sdff or an async reset)
+				dbit = src_strip(x, sigmap(d[idx]));
 			}
 			if (x == nullptr || x->type != ID($xor))
 				return false;
@@ -1746,13 +1871,39 @@ struct CdcAnalyzer
 				return false;
 			return true;
 		};
+		// a synchronous reset left as a $mux in front of D (proc without
+		// opt_dff) counts as the register's srst: one hop, one common
+		// select and polarity over every G and B bit, or none at all
+		int msrst = -2;
+		SigBit msel;
+		bool msel_hi = false;
+		auto mux_ctl = [&](Cell *cell, SigBit d, SigBit &data, State &val) {
+			FfData f(nullptr, cell);
+			SigBit sel;
+			bool hi = false;
+			int v = srst_view(d, ff_domain(cell), data, sel, hi, val);
+			if (v < 0 || (v == 1 && (f.has_arst || f.has_srst)))
+				return false;
+			if (msrst == -2) {
+				msrst = v;
+				msel = sel;
+				msel_hi = hi;
+				return true;
+			}
+			return v == msrst && (v == 0 || (sel == msel && hi == msel_hi));
+		};
 		// each G bit's D is a $xor output (one register stage, no pipeline)
 		SigSpec gd, grst;
 		for (auto &p : gff) {
 			if (!same_ctl(p.first))
 				return false;
 			FfData f(nullptr, p.first);
-			SigBit d = sigmap(f.sig_d[p.second]);
+			SigBit d;
+			State mval = State::Sx;
+			if (!mux_ctl(p.first, sigmap(f.sig_d[p.second]), d, mval))
+				return false;
+			if (msrst == 1)
+				grst.append(mval);
 			auto dit = drivers.find(d);
 			if (dit == drivers.end() || dit->second.first->type != ID($xor))
 				return false;
@@ -1774,7 +1925,7 @@ struct CdcAnalyzer
 				FfData f(nullptr, cell);
 				SigSpec d = sigmap(f.sig_d);
 				for (int k = 0; k < GetSize(d); k++)
-					if (d[k] == ws && same_ctl(cell)) {
+					if (srst_strip(d[k], ff_domain(cell)) == ws && same_ctl(cell)) {
 						found = cell;
 						idx = k;
 						break;
@@ -1785,6 +1936,12 @@ struct CdcAnalyzer
 			if (!found)
 				return false;
 			FfData f(nullptr, found);
+			SigBit bdata;
+			State mval = State::Sx;
+			if (!mux_ctl(found, sigmap(f.sig_d[idx]), bdata, mval) || bdata != ws)
+				return false;
+			if (msrst == 1)
+				brst.append(mval);
 			bq.append(sigmap(f.sig_q[idx]));
 			bff.push_back(std::make_pair(found, idx));
 			if (f.has_arst)
@@ -1826,7 +1983,7 @@ struct CdcAnalyzer
 		for (auto w : wbits)
 			ws.append(sigmap(w));
 		// reset consistency: G's reset value = encoder(B's reset value)
-		if (ref.has_arst || ref.has_srst) {
+		if (ref.has_arst || ref.has_srst || msrst == 1) {
 			if (GetSize(grst) != GetSize(gd) || GetSize(brst) != n || !grst.is_fully_const() || !brst.is_fully_const())
 				return false;
 			pool<SigBit> stop;
@@ -1890,7 +2047,8 @@ struct CdcAnalyzer
 				return false;
 			dom = d;
 			q.append(b);
-			dsig.append(sigmap(ff.sig_d[idx]));
+			// the register's own synchronous reset is not a step (as for $sdff)
+			dsig.append(src_strip(cell, sigmap(ff.sig_d[idx])));
 		}
 		int n = GetSize(q);
 		if (n < 2)
@@ -2258,8 +2416,12 @@ struct CdcAnalyzer
 			if (GetSize(ff.sig_d) == ff.width) {
 				SigSpec dsig = sigmap(ff.sig_d);
 				for (int i = 0; i < ff.width; i++) {
+					// a destination-side synchronous reset in front of D
+					// only forces a constant: the crossing net is behind it
+					// (and its domains are exact, a wide mux's are per cell)
+					SigBit xbit = srst_strip(dsig[i], d_ff);
 					std::set<int> foreign, kin;
-					for (int d : bit_domains(dsig[i]))
+					for (int d : bit_domains(xbit))
 						if (d != d_ff) {
 							if (family_of(d) == family_of(d_ff))
 								kin.insert(d);
@@ -2268,29 +2430,32 @@ struct CdcAnalyzer
 						}
 					if (!kin.empty())
 						findings.push_back({"OK", "same-clock-family", join_domains(kin),
-								domain_names[d_ff], bit_name(dsig[i]), cname});
+								domain_names[d_ff], bit_name(xbit), cname});
 					if (foreign.empty())
 						continue;
-					Crossing c{d_ff, foreign, bit_name(dsig[i]), dsig[i], cname,
+					Crossing c{d_ff, foreign, bit_name(xbit), xbit, cname,
 							is_synchronized(cell, i, d_ff), cell, i};
 					if (c.synced) {
 						// the first stage is metastable: only the second
 						// stage may read it (assertions that observe it are
-						// not hardware and do not count)
+						// not hardware and do not count), also when it reaches
+						// the second stage through a synchronous-reset mux
 						auto chain = sync_chain(cell, i, d_ff);
 						SigBit q1 = sigmap(ff.sig_q[i]);
-						if (q1.wire && q1.wire->port_output)
-							c.fanout = true;
-						auto cit = consumers.find(q1);
-						if (cit != consumers.end())
-							for (Cell *u : cit->second)
-								if (u != chain[1].first && !is_formal(u))
-									c.fanout = true;
+						pool<Cell *> readers;
+						pool<SigBit> carried;
+						srst_readers(q1, d_ff, readers, carried);
+						for (auto b : carried)
+							if (b.wire && b.wire->port_output)
+								c.fanout = true;
+						for (Cell *u : readers)
+							if (u != chain[1].first && !is_formal(u))
+								c.fanout = true;
 						// the crossing net must be a launch flop's Q: logic
 						// between the source flops and the synchronizer can
 						// glitch, and a glitch is what the synchronizer then
 						// captures
-						auto dit = drivers.find(dsig[i]);
+						auto dit = drivers.find(xbit);
 						if (dit != drivers.end() && !dit->second.first->is_builtin_ff())
 							c.comb = true;
 					}
@@ -2783,8 +2948,11 @@ struct CdcPass : public Pass {
 		log("  - synchronizer-2ff   (OK)      crossing followed by a 2+ stage chain of\n");
 		log("                                 same-domain flip-flops (Q feeding next D),\n");
 		log("                                 launched from a flip-flop Q, first stage\n");
-		log("                                 read only by the second stage\n");
-		log("  - sync-fanout        (ERROR)   the first (metastable) synchronizer stage\n");
+		log("                                 read only by the second stage; a stage\n");
+		log("                                 may have a synchronous reset (a $mux with\n");
+		log("                                 a constant leg whose select is in the\n");
+		log("                                 stage's domain or a primary input)\n");
+		log("  - sync-fanout       (ERROR)   the first (metastable) synchronizer stage\n");
 		log("                                 also feeds logic or a port\n");
 		log("  - comb-before-sync   (WARNING) the synchronized net is combinational\n");
 		log("                                 logic, not a launch flop's Q: it can\n");

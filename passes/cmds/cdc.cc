@@ -1300,6 +1300,69 @@ struct CdcAnalyzer
 		return bad;
 	}
 
+	// reset-unsync-foreign (cdc10): the launch domains of an async reset
+	// bit, PER BIT.  bit_domains() is propagated per cell, so an own-domain
+	// reset bit sliced from a wide cell whose other bits are foreign
+	// carries the foreign domain too.  This walk follows the lane through
+	// bitwise cells (as reset_glitch_domains does) down to flop Qs; where
+	// it cannot follow exactly (unknown or formal cells, a lane outside a
+	// narrower input, the size cap) it falls back to the cell-union
+	// bit_domains() of that bit, so it never drops a real foreign leaf.
+	// port is set when an input port is reached.
+	std::set<int> arst_leaf_domains(SigBit arst, bool &port)
+	{
+		std::set<int> doms;
+		pool<SigBit> seen;
+		std::vector<SigBit> work = {sigmap(arst)};
+		port = false;
+		while (!work.empty()) {
+			SigBit bit = work.back();
+			work.pop_back();
+			if (!bit.wire || !seen.insert(bit).second)
+				continue;
+			if (GetSize(seen) > 4096)
+				return bit_domains(sigmap(arst));
+			if (bit.wire->port_input)
+				port = true;
+			auto dit = drivers.find(bit);
+			if (dit == drivers.end())
+				continue;	// port / undriven
+			Cell *drv = dit->second.first;
+			int yidx = dit->second.second;
+			if (drv->is_builtin_ff()) {
+				for (int d : bit_domains(bit))
+					doms.insert(d);
+				continue;
+			}
+			if (is_formal(drv) || !yosys_celltypes.cell_known(drv->type)) {
+				for (int d : bit_domains(bit))
+					doms.insert(d);
+				continue;
+			}
+			bool bitwise = drv->type.in(ID($not), ID($pos), ID($buf), ID($and), ID($or),
+					ID($xor), ID($xnor), ID($mux), ID($bwmux));
+			for (auto &conn : drv->connections()) {
+				if (!drv->input(conn.first))
+					continue;
+				SigSpec in = sigmap(conn.second);
+				bool lane = (bitwise && conn.first != ID::S) ||
+						(drv->type == ID($bwmux) && conn.first == ID::S);
+				if (lane && yidx >= 0 && yidx < GetSize(in))
+					work.push_back(in[yidx]);
+				else if (lane) {
+					// narrower input (sign/zero extension): be conservative
+					for (int d : bit_domains(bit))
+						doms.insert(d);
+					for (auto b : in)
+						work.push_back(b);
+				} else
+					for (auto b : in)
+						work.push_back(b);
+			}
+		}
+		return doms;
+	}
+
 	// reset-sync-oneflop: the async reset net (through inverters) is the Q
 	// of a flop H in the SAME domain whose D is a constant c and whose
 	// async reset value is !c -- the head of a reset synchronizer -- and
@@ -2509,10 +2572,24 @@ struct CdcAnalyzer
 							domain_names[d_ff], bit_name(bit), cname});
 				} else if (!foreign.empty() || external) {
 					std::string srcs = foreign.empty() ? "(external)" : join_domains(foreign);
-					if (cls.empty())
-						findings.push_back({"WARNING", "reset-cdc", srcs,
-								domain_names[d_ff], bit_name(bit), cname});
-					else
+					if (cls.empty()) {
+						// cdc10: per bit, not per cell (see arst_leaf_domains)
+						bool port = false;
+						std::set<int> pf;
+						for (int d : arst_leaf_domains(bit, port))
+							if (d != d_ff && family_of(d) != family_of(d_ff))
+								pf.insert(d);
+						if (!pf.empty())
+							// launched by another clock and not synchronized:
+							// deassertion lands at an arbitrary point of this clock
+							findings.push_back({"ERROR", "reset-unsync-foreign", join_domains(pf),
+									domain_names[d_ff], bit_name(bit), cname});
+						else if (external || port)
+							findings.push_back({"WARNING", "reset-cdc", "(external)",
+									domain_names[d_ff], bit_name(bit), cname});
+						// else: the foreign domain came from another bit of a
+						// wide cell; this bit is own-domain, no finding
+					} else
 						findings.push_back({"OK", cls, srcs,
 								domain_names[d_ff], bit_name(bit), cname});
 				} else if (cls == "reset-sync-deassert") {
@@ -3035,10 +3112,15 @@ struct CdcPass : public Pass {
 		log("  - unanalyzed-input   (UNANALYZED) input port reaching FF data with no\n");
 		log("                                 known launch clock\n");
 		log("  - unsynchronized-bus (ERROR)   a multi-bit crossing with unsynchronized bits\n");
-		log("  - reset-cdc          (WARNING) asynchronous reset input driven from another\n");
-		log("                                 clock domain or from an external input port\n");
-		log("                                 whose deassertion is not synchronized in the\n");
-		log("                                 destination domain\n");
+		log("  - reset-unsync-foreign (ERROR) asynchronous reset launched (per bit, through\n");
+		log("                                 combinational logic) by a flop of another\n");
+		log("                                 clock domain, with no reset synchronizer in\n");
+		log("                                 the destination domain: deassertion lands at\n");
+		log("                                 an arbitrary point of the destination clock\n");
+		log("  - reset-cdc          (WARNING) asynchronous reset driven from an external\n");
+		log("                                 input port whose deassertion is not\n");
+		log("                                 synchronized in the destination domain (the\n");
+		log("                                 port may already be synchronous to it)\n");
 		log("\n");
 		log("Each domain's clock net is traced back through the driver graph to the\n");
 		log("domain(s) it derives from (register dividers, gated clocks, clock muxes),\n");

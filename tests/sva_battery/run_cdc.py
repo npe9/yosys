@@ -12,7 +12,8 @@ Expected findings (one table line per crossing bit, plus reset findings):
   cdc_bare       | 1x ERROR    unsynchronized-bit  (clk_a -> clk_b)
   cdc_gray_bus   | 4x WARNING  comb-before-sync    (clk_a -> clk_b, 4 bits: the Gray
                    |                                value is combinational, not a launch flop)
-  cdc_reset      | 2x WARNING  reset-cdc           (external port + foreign domain)
+  cdc_reset      | 1x WARNING  reset-cdc           (external port)
+                   | 1x ERROR    reset-unsync-foreign (clk_a-launched reset, cdc10)
   cdc_async_fifo | 8x WARNING  comb-before-sync    (two 4-bit gray pointers, each a
                    |                                combinational encoder output)
                    | 1x OK       synchronizer-2ff    (flag, clk_a -> clk_b)
@@ -60,7 +61,10 @@ EXPECTED = {
     ("cdc_sync_2ff", "OK", "synchronizer-2ff"): 1,
     ("cdc_bare", "ERROR", "unsynchronized-bit"): 1,
     ("cdc_gray_bus", "WARNING", "comb-before-sync"): 4,
-    ("cdc_reset", "WARNING", "reset-cdc"): 2,
+    # cdc10 (2026-12-02): a reset launched by another clock domain with no
+    # synchronizer is an ERROR; a raw input-port reset stays a WARNING
+    ("cdc_reset", "WARNING", "reset-cdc"): 1,
+    ("cdc_reset", "ERROR", "reset-unsync-foreign"): 1,
     ("cdc_async_fifo", "WARNING", "comb-before-sync"): 8,
     ("cdc_async_fifo", "OK", "synchronizer-2ff"): 1,
     ("cdc_eq_bin", "WARNING", "synced-bus"): 4,

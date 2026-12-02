@@ -1,0 +1,38 @@
+# cdc10 (2026-12-02): foreign-domain async reset with no synchronizer ->
+# ERROR reset-unsync-foreign; raw port reset -> WARNING reset-cdc; an
+# own-domain bit of a wide cell with a foreign bit -> no reset finding.
+# See cdc_reset_foreign.sv.
+read_verilog -sv cdc_reset_foreign.sv
+design -save src
+
+design -load src
+hierarchy -top rf_foreign
+proc
+flatten
+opt_clean
+logger -expect log "ERROR: +reset-unsync-foreign +clk_x -> clk_y" 1
+logger -expect log "findings: 1 errors" 1
+cdc
+logger -check-expected
+
+design -load src
+hierarchy -top rf_port
+proc
+flatten
+opt_clean
+logger -expect log "WARNING: +reset-cdc +\(external\) -> clk_y" 1
+logger -expect log "findings: 0 errors" 1
+cdc
+logger -check-expected
+
+design -load src
+hierarchy -top rf_wide
+proc
+flatten
+opt_clean
+# the mechanism: one 2-bit $not mixes the clk_x and clk_y bits
+select -assert-count 1 t:$not r:A_WIDTH=2 %i
+# no finding of any severity besides the unanalyzed data ports
+logger -expect log "findings: 0 errors, 0 warnings, 0 ok, 3 unanalyzed" 1
+cdc
+logger -check-expected

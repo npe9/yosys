@@ -18,7 +18,8 @@
 //   cdc_bare         | 1x ERROR    unsynchronized-bit  (clk_a -> clk_b)
 //   cdc_gray_bus     | 4x WARNING  comb-before-sync    (clk_a -> clk_b, 4 bits: gray_a
 //                    |                                is combinational, not a launch flop)
-//   cdc_reset        | 2x WARNING  reset-cdc           (external port + foreign domain)
+//   cdc_reset        | 1x WARNING  reset-cdc           (external port)
+//                    | 1x ERROR    reset-unsync-foreign (foreign domain, cdc10)
 //   cdc_async_fifo   | 8x WARNING  comb-before-sync    (two 4-bit gray pointers, each a
 //                    |                                combinational encoder output)
 //                    | 1x OK       synchronizer-2ff    (flag, clk_a -> clk_b)
@@ -51,8 +52,9 @@
 // promotes to OK synchronizer-2ff.
 //
 // Note: cdc_reset also contains an async-reset FF whose reset comes from a
-// top-level input port; both reset-cdc sub-cases (external port, foreign
-// domain FF) are exercised on purpose.
+// top-level input port; both reset sub-cases (external port: WARNING
+// reset-cdc, foreign domain FF: ERROR reset-unsync-foreign) are exercised
+// on purpose.
 
 // ---------------------------------------------------------------------------
 // (a) two-flop synchronizer: single-bit crossing with a proper sync chain.
@@ -134,8 +136,9 @@ endmodule
 
 // ---------------------------------------------------------------------------
 // (d) asynchronous reset from another domain.
-//     Expect: 2 WARNING (reset-cdc): rst_a_n reset by external port ext_rst_n,
-//     and cnt_b reset by the clk_a-domain signal rst_a_n.
+//     Expect: WARNING reset-cdc: rst_a_n reset by external port ext_rst_n;
+//     ERROR reset-unsync-foreign (cdc10): cnt_b reset by the clk_a-domain
+//     signal rst_a_n.
 // ---------------------------------------------------------------------------
 module cdc_reset (
     input  logic clk_a,

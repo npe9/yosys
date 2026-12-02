@@ -31,7 +31,9 @@ proc
 flatten
 opt_clean
 logger -expect log "ERROR: +reset-sync-oneflop +clk_a -> clk_b, bit hold_b" 1
-logger -expect log "findings: 1 errors" 1
+# cdc10: the lone head's own reset is clk_a-launched and unsynchronized
+logger -expect log "ERROR: +reset-unsync-foreign +clk_a -> clk_b, bit kill_a" 1
+logger -expect log "findings: 2 errors" 1
 cdc
 logger -check-expected
 

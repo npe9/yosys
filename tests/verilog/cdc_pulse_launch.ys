@@ -1,0 +1,47 @@
+# pulse loss (2026-12-03): WARNING pulse-launch for a lone synchronizer whose
+# launch flop provably carries a one-cycle pulse; -obligations adds the hold
+# obligation cdc_hold_<n>. See cdc_pulse_launch.sv.
+read_verilog -sv cdc_pulse_launch.sv
+design -save src
+
+design -load src
+hierarchy -top pl_edge
+proc
+flatten
+opt_clean
+logger -expect log "WARNING: +pulse-launch +clk_a -> clk_b, bit src .*obligation cdc_hold_0" 1
+logger -expect log "findings: 0 errors, 1 warnings, 0 ok" 1
+cdc -obligations
+logger -check-expected
+select -assert-count 1 t:$assert a:cdc_obligation %i
+
+design -load src
+hierarchy -top pl_tick
+proc
+flatten
+opt_clean
+logger -expect log "WARNING: +pulse-launch +clk_a -> clk_b, bit tick" 1
+cdc
+logger -check-expected
+
+# a $dffe toggle (D = ~Q, enable ev) holds Q while ev is low: not a pulse
+design -load src
+hierarchy -top pl_toggle
+proc
+flatten
+opt_dff
+opt_clean
+select -assert-count 1 t:$dffe
+logger -expect log "OK: +synchronizer-2ff +clk_a -> clk_b, bit src" 1
+logger -expect log "findings: 0 errors, 0 warnings, 1 ok" 1
+cdc
+logger -check-expected
+
+design -load src
+hierarchy -top pl_stretch
+proc
+flatten
+opt_clean
+logger -expect log "OK: +synchronizer-2ff +clk_a -> clk_b, bit src" 1
+cdc
+logger -check-expected

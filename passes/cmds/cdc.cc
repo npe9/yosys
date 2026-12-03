@@ -130,6 +130,13 @@ struct CdcAnalyzer
 	std::vector<QdObligation> qd_obligs;
 	std::map<std::tuple<Cell *, SigBit, bool>, int> qd_index;
 	int qd_count = 0;
+	// pulse loss (2026-12-02): hold obligations of pulse-launch synchronizers
+	struct HoldObligation {
+		std::string name;
+		SigBit src, s1;
+	};
+	std::vector<HoldObligation> hold_obligs;
+	int hold_count = 0;
 
 	// capture flop bit c holds its value unless an enable is set:
 	// $dffe-style CE, or D = $mux with the flop's own Q on one input.
@@ -507,7 +514,7 @@ struct CdcAnalyzer
 		// (empty flag low with equal pointers) and was reported as
 		// reset-abort.
 		dict<SigBit, SigBit> repl;	// primary reset input -> its inactive constant
-		if (!qd_obligs.empty()) {
+		if (!qd_obligs.empty() || !hold_obligs.empty()) {
 			std::map<SigBit, bool> resets;	// bit -> active polarity
 			for (auto cell : module->cells()) {
 				if (!cell->is_builtin_ff())
@@ -624,6 +631,151 @@ struct CdcAnalyzer
 			log("  added obligation %s (%d data bits%s)\n", o.name.c_str(), GetSize(o.src),
 					o.cone ? stringf(", FIFO read mux of %d cells", GetSize(cones[oi].cells)).c_str() : "");
 		}
+		// pulse hold: whenever the launch flop changes (any step of the
+		// interleaved model), stage 1 already holds its previous level,
+		// i.e. every level the source launched was sampled before it was
+		// replaced.  On free clocks this proves only for a closed-loop
+		// protocol (the launch level is held until an acknowledge returns).
+		for (auto &h : hold_obligs) {
+			Wire *pw = module->addWire(NEW_ID);
+			pw->attributes[ID::init] = Const(State::S0, 1);
+			module->addFf(NEW_ID, h.src, pw);
+			Wire *ww = module->addWire(NEW_ID);
+			ww->attributes[ID::init] = Const(State::S0, 1);
+			module->addFf(NEW_ID, State::S1, ww);
+			SigSpec changed = module->Xor(NEW_ID, h.src, pw);
+			SigSpec ev = module->And(NEW_ID, changed, ww);
+			SigSpec ok = module->Eq(NEW_ID, h.s1, pw);
+			SigSpec a = module->Or(NEW_ID, module->Not(NEW_ID, ev), ok);
+			Cell *as = module->addAssert(RTLIL::escape_id(h.name), a, State::S1);
+			as->set_bool_attribute(ID(cdc_obligation));
+			log("  added obligation %s (pulse hold, %s -> %s)\n", h.name.c_str(), log_signal(h.src), log_signal(h.s1));
+		}
+	}
+
+	// The launch flop Q bit `q` (driven by `ffc`) carries a one-cycle pulse:
+	// it can be 1, and it is never 1 in two consecutive cycles of its clock.
+	// Two frames: every flop is free at frame 1; at frame 2 the flops of the
+	// launch domain whose D cones feed q's next-state logic take their
+	// frame-1 next state (other flops stay free, async-reset flops make
+	// SatGen refuse: no claim).  `q` high at frame 2 with its D high at
+	// frame 2 must be UNSAT.
+	bool one_cycle_pulse(Cell *ffc, SigBit q)
+	{
+		int dom = ff_domain(ffc);
+		pool<Cell *> comb, ffs;
+		auto cone = [&](Cell *f, int depth, auto &&self) -> bool {
+			if (!ffs.insert(f).second)
+				return true;
+			std::vector<SigBit> work;
+			pool<SigBit> seen;
+			FfData ff(nullptr, f);
+			for (auto &conn : f->connections())
+				if (f->input(conn.first) && conn.first != ID::CLK)
+					for (auto b : sigmap(conn.second))
+						if (b.wire && seen.insert(b).second)
+							work.push_back(b);
+			while (!work.empty()) {
+				SigBit b = work.back();
+				work.pop_back();
+				auto dit = drivers.find(b);
+				if (dit == drivers.end())
+					continue;
+				Cell *drv = dit->second.first;
+				if (drv->is_builtin_ff()) {
+					if (depth > 0 && ff_domain(drv) == dom && !self(drv, depth - 1, self))
+						return false;
+					continue;
+				}
+				if (!drv->known() || drv->type.in(ID($dl), ID($dlatch)) || is_formal(drv))
+					return false;
+				if (!comb.insert(drv).second)
+					continue;
+				if (GetSize(comb) > 2000) {
+					bound_hits++;
+					return false;
+				}
+				for (auto &conn : drv->connections())
+					if (drv->input(conn.first))
+						for (auto ib : sigmap(conn.second))
+							if (ib.wire && seen.insert(ib).second)
+								work.push_back(ib);
+			}
+			return true;
+		};
+		if (!cone(ffc, 1, cone))
+			return false;
+		ezSatPtr ez;
+		SatGen satgen(ez.get(), &sigmap);
+		for (Cell *c : comb)
+			if (!satgen.importCell(c, 1) || !satgen.importCell(c, 2))
+				return false;
+		for (Cell *f : ffs)
+			if (!satgen.importCell(f, 2))
+				return false;
+		FfData lf(nullptr, ffc);
+		SigSpec qs = sigmap(lf.sig_q);
+		int idx = -1;
+		for (int i = 0; i < GetSize(qs); i++)
+			if (qs[i] == q)
+				idx = i;
+		if (idx < 0 || idx >= GetSize(lf.sig_d))
+			return false;
+		if (lf.has_arst || lf.has_aload || lf.has_sr)
+			return false;
+		int q2 = satgen.importSigBit(q, 2);
+		// the flop's next state at frame 2, not its raw D: a $dffe holds
+		// Q while its enable is low (a toggle `if (ev) q <= ~q` has D = ~Q)
+		int nx = satgen.importSigBit(sigmap(lf.sig_d[idx]), 2);
+		int en = ez->CONST_TRUE;
+		if (lf.has_ce) {
+			en = satgen.importSigBit(sigmap(lf.sig_ce[0]), 2);
+			if (!lf.pol_ce)
+				en = ez->NOT(en);
+		}
+		if (lf.has_srst) {
+			State rv = lf.val_srst[idx];
+			if (rv != State::S0 && rv != State::S1)
+				return false;
+			int sr = satgen.importSigBit(sigmap(lf.sig_srst[0]), 2);
+			if (!lf.pol_srst)
+				sr = ez->NOT(sr);
+			int rvl = rv == State::S1 ? ez->CONST_TRUE : ez->CONST_FALSE;
+			if (lf.has_ce && lf.ce_over_srst)
+				nx = ez->ITE(en, ez->ITE(sr, rvl, nx), q2);
+			else
+				nx = ez->ITE(sr, rvl, ez->ITE(en, nx, q2));
+		} else
+			nx = ez->ITE(en, nx, q2);
+		if (!ez->solve(q2))
+			return false;	// never high: a constant, not a pulse
+		return !ez->solve(ez->AND(q2, nx));
+	}
+
+	// the finding of a synchronizer that stands alone: OK, unless its launch
+	// flop provably carries a one-cycle pulse, which a slower destination
+	// clock never samples (pulse loss; the hold obligation can clear it)
+	void lone_sync(const Crossing &c)
+	{
+		auto dit = drivers.find(c.dbit);
+		if (dit != drivers.end() && dit->second.first->is_builtin_ff() && FfData(nullptr, dit->second.first).has_clk &&
+				one_cycle_pulse(dit->second.first, c.dbit)) {
+			std::string oblig;
+			if (want_obligations) {
+				FfData sf(nullptr, c.ffcell);
+				HoldObligation h;
+				h.name = stringf("cdc_hold_%d", hold_count++);
+				h.src = c.dbit;
+				h.s1 = sigmap(sf.sig_q[c.qidx]);
+				hold_obligs.push_back(h);
+				oblig = h.name;
+			}
+			findings.push_back({"WARNING", "pulse-launch", join_domains(c.srcs),
+					domain_names[c.dst], c.bit, c.cell, "", oblig});
+			return;
+		}
+		findings.push_back({"OK", "synchronizer-2ff", join_domains(c.srcs),
+				domain_names[c.dst], c.bit, c.cell});
 	}
 
 	static bool is_formal(Cell *cell)
@@ -2726,9 +2878,7 @@ struct CdcAnalyzer
 			if (GetSize(synced) == 1) {
 				// a lone synchronized member (of a mixed group) is an
 				// independent synchronizer
-				Crossing &c = crossings[synced.front()];
-				findings.push_back({"OK", "synchronizer-2ff", join_domains(c.srcs),
-						domain_names[c.dst], c.bit, c.cell});
+				lone_sync(crossings[synced.front()]);
 				continue;
 			}
 			{
@@ -2876,8 +3026,8 @@ struct CdcAnalyzer
 					bool lone = GetSize(comps[find(a)]) == 1;
 					std::string sev = "WARNING", cls = "synced-bus";
 					if (lone) {
-						sev = "OK";
-						cls = "synchronizer-2ff";
+						lone_sync(c);
+						continue;
 					} else if (comp_gray[find(a)]) {
 						// Gray shape is not Gray behaviour: OK only once
 						// the encoded vector is proved to step by one
@@ -3087,7 +3237,16 @@ struct CdcPass : public Pass {
 		log("                                 may have a synchronous reset (a $mux with\n");
 		log("                                 a constant leg whose select is in the\n");
 		log("                                 stage's domain or a primary input)\n");
-		log("  - sync-fanout       (ERROR)   the first (metastable) synchronizer stage\n");
+		log("  - pulse-launch       (WARNING) a lone synchronizer whose launch flop\n");
+		log("                                 provably carries a one-cycle pulse (it can\n");
+		log("                                 be 1 and its next state is 0 whenever it\n");
+		log("                                 is 1): a slower destination clock never\n");
+		log("                                 samples it. -obligations adds cdc_hold_<n>\n");
+		log("                                 (stage 1 holds the old level whenever the\n");
+		log("                                 launch flop changes); cdc_prove.py reports\n");
+		log("                                 OK pulse-held when it proves. No claim for\n");
+		log("                                 an async-reset launch flop\n");
+		log("  - sync-fanout      (ERROR)   the first (metastable) synchronizer stage\n");
 		log("                                 also feeds logic or a port\n");
 		log("  - comb-before-sync   (WARNING) the synchronized net is combinational\n");
 		log("                                 logic, not a launch flop's Q: it can\n");

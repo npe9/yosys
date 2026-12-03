@@ -2,5 +2,6 @@ logger -expect-no-warnings -nowarn "is implicitly declared."
 read_verilog << EOF
 module top(...);
 	assign b = w;
+	assign w = 1'b0; // IEEE 1800-2017 6.10: w is an implicit net only as a continuous-assignment LHS
 endmodule
 EOF

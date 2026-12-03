@@ -2049,9 +2049,20 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 						// name with neither context that is read on the right
 						// of a procedural assignment is an undeclared
 						// identifier: a degradation (an error on a strict read;
-						// it reads a free wire). Other reads keep upstream's
-						// leniency below.
-						AstNode *proc_read = nullptr;
+						// it reads a free wire). So is one read on the right
+						// of a continuous assignment, or in a condition (an
+						// if or case selector, a case-item expression). Other
+						// reads (event controls, procedural LHS, task
+						// arguments) keep upstream's leniency below.
+						AstNode *proc_read = nullptr, *other_read = nullptr;
+						const char *other_ctx = nullptr;
+						// `mem[-1]': an element name made by the lowering (a
+						// memory turned into registers loses negative-index
+						// elements), not a source identifier
+						bool elem_name = str.find('[') != std::string::npos;
+						// declarations this frontend drops leave the same
+						// free wire: say so rather than claim the source wrong
+						const char *lost_decl_hint = " If it is declared (a specparam, a foreach loop variable), this frontend lost that declaration.";
 						bool port_net = false;
 						// system names read without parentheses (`$time`,
 						// `$realtime`) and a class `new` are not identifiers
@@ -2098,13 +2109,61 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 									for (auto &arg : ch->children)
 										if (arg && (arg->type == AST_ARGUMENT || ch->type == AST_PRIMITIVE) && reads(arg.get()))
 											port_net = true;
+								// a primitive already lowered to an assignment
+								// (simplify marks it): any of its terminals
+								if (ch->type == AST_ASSIGN && ch->attributes.count(ID(sv_from_primitive)) && reads(ch.get()))
+									port_net = true;
+								if (ch->type == AST_GENBLOCK)
+									for (auto &g : ch->children)
+										if (g && g->type == AST_ASSIGN && g->attributes.count(ID(sv_from_primitive)) && reads(g.get()))
+											port_net = true;
 							}
+							// a continuous-assignment RHS, or a condition in a
+							// process: `if` lowers to AST_CASE whose child 0 is
+							// the selector, and each AST_COND holds its item
+							// expressions before the body (the last child)
+							std::function<void(AstNode *, bool)> scan_other = [&](AstNode *n, bool in_proc) {
+								if (!n || other_read)
+									return;
+								bool p = in_proc || n->type == AST_ALWAYS || n->type == AST_INITIAL;
+								if (!p && n->type == AST_ASSIGN && GetSize(n->children) >= 2) {
+									if ((other_read = find_id(n->children[1].get())) != nullptr) {
+										other_ctx = "on the right-hand side of a continuous assignment";
+										return;
+									}
+								}
+								if (p && n->type == AST_CASE && !n->children.empty()) {
+									if ((other_read = find_id(n->children[0].get())) != nullptr) {
+										other_ctx = "in a condition (an if or case selector)";
+										return;
+									}
+								}
+								if (p && n->type == AST_COND)
+									for (int i = 0; i + 1 < GetSize(n->children); i++)
+										if ((other_read = find_id(n->children[i].get())) != nullptr) {
+											other_ctx = "in a condition (a case-item expression)";
+											return;
+										}
+								for (auto &ch : n->children)
+									scan_other(ch.get(), p);
+							};
 							if (!port_net)
 								for (auto &ch : current_ast_mod->children)
 									scan(ch.get(), false);
+							if (!port_net && !proc_read)
+								for (auto &ch : current_ast_mod->children)
+									scan_other(ch.get(), false);
 						}
 						if (proc_read != nullptr) {
-							degrade(proc_read->location.to_loc(), "Identifier `%s' is not declared: it is read on the right-hand side of a procedural assignment, which does not declare an implicit net (IEEE 1800-2017 6.10); it reads an undriven wire.\n", str.c_str());
+							if (elem_name)
+								degrade(proc_read->location.to_loc(), "Array element `%s' did not resolve to a declared element (a lowering failure, e.g. a negative index into a memory turned into registers): it is read on the right-hand side of a procedural assignment and reads an undriven wire.\n", str.c_str());
+							else
+								degrade(proc_read->location.to_loc(), "Identifier `%s' is not declared: it is read on the right-hand side of a procedural assignment, which does not declare an implicit net (IEEE 1800-2017 6.10); it reads an undriven wire.%s\n", str.c_str(), lost_decl_hint);
+						} else if (other_read != nullptr) {
+							if (elem_name)
+								degrade(other_read->location.to_loc(), "Array element `%s' did not resolve to a declared element (a lowering failure, e.g. a negative index into a memory turned into registers): it is read %s and reads an undriven wire.\n", str.c_str(), other_ctx);
+							else
+								degrade(other_read->location.to_loc(), "Identifier `%s' is not declared: it is read %s, which does not declare an implicit net (IEEE 1800-2017 6.10); it reads an undriven wire.%s\n", str.c_str(), other_ctx, lost_decl_hint);
 						} else
 						// upstream's own leniency under `default_nettype wire`;
 						// dotted names included: interface-port members

@@ -1,6 +1,6 @@
 # Register v3 B5 marks survive flatten: a degraded submodule, inlined,
 # leaves its reasons on the parent, so ic3 still refuses the design
-read_verilog -sv -formal <<EOT
+read_verilog -sv -formal -permissive <<EOT
 module sub(input clk, output o);
 	assign o = undeclared_x;
 endmodule
@@ -21,6 +21,6 @@ flatten
 select -assert-mod-count 1 A:sv_degraded
 select -assert-mod-count 1 top
 async2sync
-logger -expect log "design carries sv_degraded: top: Identifier `\\undeclared_x' is implicitly declared. @<inlined>:2" 1
+logger -expect log "design carries sv_degraded: top: Identifier `\\undeclared_x' is not declared: it is read on the right-hand side of a continuous assignment.* @<inlined>:2" 1
 logger -expect error "refusing a design that carries sv_degraded" 1
 ic3 -init-zero

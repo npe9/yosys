@@ -10193,6 +10193,10 @@ skip_generate_case:;
 
 			str.clear();
 			type = AST_ASSIGN;
+			// a port expression of a primitive declares an implicit net
+			// (IEEE 1800-2017 6.10): genRTLIL's undeclared-read check
+			// must still see this context after the lowering
+			set_attribute(ID(sv_from_primitive), AstNode::mkconst_int(location, 1, false));
 			children.push_back(std::move(children_list.at(0)));
 			children.back()->was_checked = true;
 			children.push_back(std::move(node));
@@ -10206,6 +10210,10 @@ skip_generate_case:;
 			int bit = str == "pullup" ? 1 : 0;
 			str.clear();
 			type = AST_ASSIGN;
+			// a port expression of a primitive declares an implicit net
+			// (IEEE 1800-2017 6.10): genRTLIL's undeclared-read check
+			// must still see this context after the lowering
+			set_attribute(ID(sv_from_primitive), AstNode::mkconst_int(location, 1, false));
 			children.push_back(std::move(children_list.at(0)));
 			children.back()->was_checked = true;
 			children.push_back(AstNode::mkconst_int(location, bit, false, 1));
@@ -10222,6 +10230,7 @@ skip_generate_case:;
 			for (auto it = children_list.begin(); it != std::prev(children_list.end()); it++) {
 				newNode->children.push_back(std::make_unique<AstNode>(location, AST_ASSIGN, std::move(*it), input->clone()));
 				newNode->children.back()->was_checked = true;
+				newNode->children.back()->set_attribute(ID(sv_from_primitive), AstNode::mkconst_int(location, 1, false));
 			}
 
 			did_something = true;
@@ -10256,6 +10265,10 @@ skip_generate_case:;
 
 			str.clear();
 			type = AST_ASSIGN;
+			// a port expression of a primitive declares an implicit net
+			// (IEEE 1800-2017 6.10): genRTLIL's undeclared-read check
+			// must still see this context after the lowering
+			set_attribute(ID(sv_from_primitive), AstNode::mkconst_int(location, 1, false));
 			children.push_back(std::move(children_list[0]));
 			children.back()->was_checked = true;
 			children.push_back(std::move(node));

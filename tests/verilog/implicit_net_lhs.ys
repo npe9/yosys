@@ -30,7 +30,7 @@ miter -equiv -flatten gold gate m
 sat -verify -prove trigger 0 m
 design -reset
 
-read_verilog -sv <<EOT
+read_verilog -sv -permissive <<EOT
 module t (input logic a, output logic p);
   assign p = q & a;
 endmodule

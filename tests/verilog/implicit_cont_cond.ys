@@ -1,0 +1,28 @@
+# permissive: one degradation per read, the module is marked
+logger -expect warning "is not declared: it is read on the right-hand side of a continuous assignment" 1
+logger -expect warning "is not declared: it is read in a condition \(an if or case selector\)" 2
+logger -expect warning "is not declared: it is read in a condition \(a case-item expression\)" 1
+read_verilog -sv -permissive implicit_cont_cond.sv
+select -assert-any A:sv_degraded E_assign_rhs %i
+select -assert-any A:sv_degraded E_if_cond %i
+select -assert-any A:sv_degraded E_case_sel %i
+select -assert-any A:sv_degraded E_case_item %i
+select -assert-none A:sv_degraded W_lhsnet %i
+logger -check-expected
+design -reset
+
+# strict: a primitive's input terminal declares an implicit net
+read_verilog -sv <<EOT
+module W_prim_in(input a, output y);
+  xor g(y, a, undecl);
+endmodule
+EOT
+design -reset
+
+# strict: the same read is an error
+logger -expect error "is not declared: it is read on the right-hand side of a continuous assignment" 1
+read_verilog -sv <<EOT
+module E_assign_rhs(output y);
+  assign y = undecl;
+endmodule
+EOT

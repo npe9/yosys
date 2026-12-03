@@ -1,0 +1,45 @@
+# cdc12 (2026-12-02): a Gray bus read in the destination with no decoder
+# (q_b <= s2_b) is OK gray-bus when the source encoder is recognized and the
+# step proof holds; logic combining the bits still needs the decoder shape;
+# a word that lost a bit to sync-fanout is not OK. See cdc_gray_nodec.sv.
+read_verilog -sv cdc_gray_nodec.sv
+design -save src
+
+design -load src
+hierarchy -top gn_ok
+proc
+flatten
+opt_clean
+logger -expect log "OK: +gray-bus +clk_a -> clk_b" 4
+logger -expect log "findings: 0 errors, 0 warnings, 4 ok, 0 unanalyzed" 1
+cdc
+logger -check-expected
+
+design -load src
+hierarchy -top gn_load
+proc
+flatten
+opt_clean
+logger -expect log "WARNING: +gray-bus-unverified +clk_a -> clk_b" 4
+logger -expect log "findings: 0 errors, 4 warnings, 0 ok, 2 unanalyzed" 1
+cdc
+logger -check-expected
+
+design -load src
+hierarchy -top gn_comb
+proc
+flatten
+opt_clean
+logger -expect log "findings: 0 errors, 4 warnings, 0 ok, 0 unanalyzed" 1
+cdc
+logger -check-expected
+
+design -load src
+hierarchy -top gn_drop
+proc
+flatten
+opt_clean
+logger -expect log "ERROR: +sync-fanout +clk_a -> clk_b" 1
+logger -expect log "findings: 1 errors, 3 warnings, 0 ok, 0 unanalyzed" 1
+cdc
+logger -check-expected

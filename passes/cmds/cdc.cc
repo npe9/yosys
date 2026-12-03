@@ -2701,10 +2701,15 @@ struct CdcAnalyzer
 				findings.push_back({sev, cls, join_domains(c.srcs),
 						domain_names[c.dst], c.bit, c.cell, "", oblig});
 			}
+			// synced members reported as sync-fanout / comb-before-sync:
+			// a Gray word that lost one of them is not read coherently
+			std::vector<Crossing> dropped;
 			{
 				std::vector<int> keep;
 				for (int i : synced) {
 					Crossing &c = crossings[i];
+					if (c.fanout || c.comb)
+						dropped.push_back(c);
 					if (c.fanout)
 						findings.push_back({"ERROR", "sync-fanout", join_domains(c.srcs),
 								domain_names[c.dst], c.bit, c.cell});
@@ -2800,7 +2805,13 @@ struct CdcAnalyzer
 				// the source side and, on the destination side, either the
 				// prefix-XOR decoder chain or an EQ-compare against a local
 				// Gray-coded vector (FIFO full/empty style, possibly with
-				// per-bit polarity on the synced operand).
+				// per-bit polarity on the synced operand) -- or no
+				// destination logic combining the bits at all (cdc12,
+				// 2026-12-02): a word read as is (q_b <= s2_b) is the old or
+				// the new code once the step proof holds.  Logic that
+				// combines the bits must be the decoder shape, since a
+				// decode mixing stages (bits sampled in different
+				// destination cycles) is not a code word.
 				std::map<int, bool> comp_gray, comp_step;
 				for (auto &it : comps) {
 					if (GetSize(it.second) < 2)
@@ -2813,7 +2824,46 @@ struct CdcAnalyzer
 							return x.ffcell->name < y.ffcell->name;
 						return x.qidx < y.qidx;
 					});
-					comp_gray[it.first] = (gray_encoder(comp) && gray_decoder(comp)) || eq_gray_compare(comp);
+					// read as is: no destination comb cell takes two of the
+					// word's synced bits (a stage-mixing or partial decode
+					// combines them and must match the decoder shape)
+					bool as_is = true;
+					for (int x = 0; x < GetSize(it.second) && as_is; x++)
+						for (int y = x + 1; y < GetSize(it.second) && as_is; y++)
+							for (Cell *cc : comb_tail[it.second[x]])
+								if (comb_tail[it.second[y]].count(cc)) {
+									as_is = false;
+									break;
+								}
+					comp_gray[it.first] = (gray_encoder(comp) && (as_is || gray_decoder(comp))) || eq_gray_compare(comp);
+					// a dropped member of the same word (same launch
+					// register, or one that extends the encoder run) means
+					// the destination mixes stages or glitchy bits into
+					// the word: no gray-bus OK for the rest of it
+					for (auto &d : dropped) {
+						if (!comp_gray[it.first])
+							break;
+						auto dd = drivers.find(d.dbit);
+						Cell *dsrc = (dd != drivers.end() && dd->second.first->is_builtin_ff()) ? dd->second.first : nullptr;
+						bool same = false;
+						for (auto &c : comp) {
+							auto cd = drivers.find(c.dbit);
+							if (dsrc != nullptr && cd != drivers.end() && cd->second.first == dsrc)
+								same = true;
+						}
+						if (!same) {
+							std::vector<Crossing> ext = comp;
+							ext.push_back(d);
+							std::sort(ext.begin(), ext.end(), [](const Crossing &x, const Crossing &y) {
+								if (x.ffcell->name != y.ffcell->name)
+									return x.ffcell->name < y.ffcell->name;
+								return x.qidx < y.qidx;
+							});
+							same = gray_encoder(ext);
+						}
+						if (same)
+							comp_gray[it.first] = false;
+					}
 					if (comp_gray[it.first]) {
 						std::vector<SigBit> dbits, wbits;
 						for (auto &c : comp)
@@ -3077,10 +3127,13 @@ struct CdcPass : public Pass {
 		log("                                 bin->gray $xor encoder in the source\n");
 		log("                                 domain, and in the destination domain either\n");
 		log("                                 a prefix-XOR decoder chain over all synced\n");
-		log("                                 bits or an $eq compare against a local\n");
-		log("                                 Gray-coded vector (FIFO full/empty style);\n");
-		log("                                 and SAT proves the encoded binary register\n");
-		log("                                 steps by +1/-1 or holds (one Gray bit per clock)\n");
+		log("                                 bits, an $eq compare against a local\n");
+		log("                                 Gray-coded vector (FIFO full/empty style), or\n");
+		log("                                 no logic combining the synced bits (the word\n");
+		log("                                 read as is); a synced bit of the word lost to\n");
+		log("                                 sync-fanout/comb-before-sync voids it; and SAT\n");
+		log("                                 proves the encoded binary register steps by\n");
+		log("                                 +1/-1 or holds (one Gray bit per clock)\n");
 		log("  - gray-bus-unverified (WARNING) Gray-shaped bus whose one-bit-per-clock\n");
 		log("                                 step could not be proved\n");
 		log("  - unsynchronized-bit (ERROR)   single-bit crossing without a synchronizer\n");

@@ -1,0 +1,48 @@
+# cdc11 (2026-12-02): an output port driven by synchronizer stage 1 ->
+# ERROR sync-fanout (before cdc11 the check looked at the SigMap
+# representative wire only, which is the register, not the port).
+# See cdc_sync_port.sv.
+read_verilog -sv cdc_sync_port.sv
+design -save src
+
+design -load src
+hierarchy -top sp_q1
+proc
+flatten
+opt_clean
+# m is an output port wire distinct from the stage-1 register s1
+select -assert-count 1 o:m
+select -assert-count 1 w:s1
+logger -expect log "ERROR: +sync-fanout +clk_a -> clk_b" 1
+logger -expect log "findings: 1 errors, 0 warnings, 0 ok, 1 unanalyzed" 1
+cdc
+logger -check-expected
+
+design -load src
+hierarchy -top sp_bus
+proc
+flatten
+opt_clean
+logger -expect log "ERROR: +sync-fanout +clk_a -> clk_b" 1
+logger -expect log "findings: 1 errors, 0 warnings, 1 ok, 1 unanalyzed" 1
+cdc
+logger -check-expected
+
+design -load src
+hierarchy -top sp_hier
+proc
+flatten
+opt_clean
+logger -expect log "ERROR: +sync-fanout +clk_a -> clk_b" 1
+logger -expect log "findings: 1 errors, 0 warnings, 0 ok, 1 unanalyzed" 1
+cdc
+logger -check-expected
+
+design -load src
+hierarchy -top sp_q2
+proc
+flatten
+opt_clean
+logger -expect log "findings: 0 errors, 0 warnings, 1 ok, 1 unanalyzed" 1
+cdc
+logger -check-expected

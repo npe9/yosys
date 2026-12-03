@@ -95,6 +95,9 @@ struct CdcAnalyzer
 	dict<SigBit, std::pair<Cell *, int>> drivers;
 	// resolved input bit -> cells reading it
 	dict<SigBit, pool<Cell *>> consumers;
+	// resolved bits of the module's output ports: the SigMap
+	// representative of a net need not be the port wire itself
+	pool<SigBit> out_port_bits;
 
 	std::vector<CdcFinding> findings;
 	int num_crossing_nets = 0;
@@ -671,6 +674,11 @@ struct CdcAnalyzer
 
 	void build_maps()
 	{
+		for (auto wire : module->wires())
+			if (wire->port_output)
+				for (auto bit : sigmap(wire))
+					if (bit.wire)
+						out_port_bits.insert(bit);
 		for (auto cell : module->cells()) {
 			if (is_formal(cell))
 				continue;
@@ -2509,7 +2517,7 @@ struct CdcAnalyzer
 						pool<SigBit> carried;
 						srst_readers(q1, d_ff, readers, carried);
 						for (auto b : carried)
-							if (b.wire && b.wire->port_output)
+							if (out_port_bits.count(b))
 								c.fanout = true;
 						for (Cell *u : readers)
 							if (u != chain[1].first && !is_formal(u))

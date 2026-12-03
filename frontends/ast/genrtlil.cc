@@ -2043,6 +2043,69 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 					if (lhs_net) {
 						log_file_warning(location.to_loc(), "Identifier `%s' is implicitly declared (an implicit scalar net, IEEE 1800-2017 6.10).\n", str);
 					} else if (flag_autowire) {
+						// IEEE 1800-2017 6.10: an implicit net is declared only
+						// by a continuous-assignment LHS (above) or a port
+						// expression of an instance or primitive. An undotted
+						// name with neither context that is read on the right
+						// of a procedural assignment is an undeclared
+						// identifier: a degradation (an error on a strict read;
+						// it reads a free wire). Other reads keep upstream's
+						// leniency below.
+						AstNode *proc_read = nullptr;
+						bool port_net = false;
+						// system names read without parentheses (`$time`,
+						// `$realtime`) and a class `new` are not identifiers
+						// of the design: they keep the leniency below
+						std::string bare = str.substr(str.size() > 0 && str[0] == '\\' ? 1 : 0);
+						bool sys_name = !bare.empty() && bare[0] == '$';
+						if (current_ast_mod && !sys_name && bare != "new" && str.find('.') == std::string::npos && str.find("::") == std::string::npos) {
+							std::function<bool(AstNode *)> reads = [&](AstNode *n) {
+								if (!n)
+									return false;
+								if (n->type == AST_IDENTIFIER && n->str == str)
+									return true;
+								for (auto &ch : n->children)
+									if (reads(ch.get()))
+										return true;
+								return false;
+							};
+							std::function<AstNode *(AstNode *)> find_id = [&](AstNode *n) -> AstNode * {
+								if (!n)
+									return nullptr;
+								if (n->type == AST_IDENTIFIER && n->str == str)
+									return n;
+								for (auto &ch : n->children)
+									if (AstNode *f = find_id(ch.get()))
+										return f;
+								return nullptr;
+							};
+							std::function<void(AstNode *, bool)> scan = [&](AstNode *n, bool in_proc) {
+								if (!n || proc_read)
+									return;
+								bool p = in_proc || n->type == AST_ALWAYS || n->type == AST_INITIAL;
+								if (p && (n->type == AST_ASSIGN_EQ || n->type == AST_ASSIGN_LE) && GetSize(n->children) >= 2) {
+									proc_read = find_id(n->children[1].get());
+									if (proc_read)
+										return;
+								}
+								for (auto &ch : n->children)
+									scan(ch.get(), p);
+							};
+							for (auto &ch : current_ast_mod->children) {
+								if (!ch)
+									continue;
+								if (ch->type == AST_CELL || ch->type == AST_PRIMITIVE)
+									for (auto &arg : ch->children)
+										if (arg && (arg->type == AST_ARGUMENT || ch->type == AST_PRIMITIVE) && reads(arg.get()))
+											port_net = true;
+							}
+							if (!port_net)
+								for (auto &ch : current_ast_mod->children)
+									scan(ch.get(), false);
+						}
+						if (proc_read != nullptr) {
+							degrade(proc_read->location.to_loc(), "Identifier `%s' is not declared: it is read on the right-hand side of a procedural assignment, which does not declare an implicit net (IEEE 1800-2017 6.10); it reads an undriven wire.\n", str.c_str());
+						} else
 						// upstream's own leniency under `default_nettype wire`;
 						// dotted names included: interface-port members
 						// (`intf.driver`) are implicit wires here by design,

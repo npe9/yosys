@@ -1,0 +1,17 @@
+# permissive: one degradation per procedural read, the module is marked
+logger -expect warning "is not declared: it is read on the right-hand side of a procedural assignment" 3
+read_verilog -sv -permissive implicit_proc_rhs.sv
+select -assert-any A:sv_degraded E_rhs_ff %i
+select -assert-any A:sv_degraded E_rhs_comb %i
+select -assert-any A:sv_degraded E_rhs_init %i
+select -assert-none A:sv_degraded W_lhsnet %i
+logger -check-expected
+design -reset
+
+# strict: the same read is an error
+logger -expect error "is not declared: it is read on the right-hand side of a procedural assignment" 1
+read_verilog -sv <<EOT
+module E_rhs_ff(input clk, output reg q);
+  always @(posedge clk) q <= undecl;
+endmodule
+EOT

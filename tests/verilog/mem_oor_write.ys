@@ -1,0 +1,39 @@
+# Memory writes through an index that can leave the range, and index sums,
+# against references that guard or narrow the index: bounded equivalence
+# from an all-zero state, on both lowerings. Before the fix:
+# - mem2reg's address register was only as wide as the range needed, so
+#   `m[5] <= d' of `m[0:3]' wrote m[1] (narrow, negative signed, bit-select);
+# - $mem zero-extended a signed index, so 3-bit `sa == -1' wrote m[7];
+# - both evaluated `m[a+b]' wider than a+b (no wrap), for reads and writes.
+read_verilog -sv mem_oor_write.sv
+select -assert-count 1 dut_1/m[1]
+proc; opt_clean; flatten; memory -nomap; memory_map; opt_clean
+miter -equiv -flatten -make_assert -ignore_gold_x ref_1 dut_1 mt_1
+miter -equiv -flatten -make_assert -ignore_gold_x ref_4 dut_4 mt_4
+miter -equiv -flatten -make_assert -ignore_gold_x ref_6 dut_6 mt_6
+miter -equiv -flatten -make_assert -ignore_gold_x ref_8 dut_8 mt_8
+miter -equiv -flatten -make_assert -ignore_gold_x ref_9 dut_9 mt_9
+miter -equiv -flatten -make_assert -ignore_gold_x ref_11 dut_11 mt_11
+sat -verify -prove-asserts -set-init-zero -seq 6 -enable_undef -set-def-inputs mt_1
+sat -verify -prove-asserts -set-init-zero -seq 6 -enable_undef -set-def-inputs mt_4
+sat -verify -prove-asserts -set-init-zero -seq 6 -enable_undef -set-def-inputs mt_6
+sat -verify -prove-asserts -set-init-zero -seq 6 -enable_undef -set-def-inputs mt_8
+sat -verify -prove-asserts -set-init-zero -seq 6 -enable_undef -set-def-inputs mt_9
+sat -verify -prove-asserts -set-init-zero -seq 6 -enable_undef -set-def-inputs mt_11
+design -reset
+
+read_verilog -sv mem_oor_write_mem.sv
+select -assert-none dut_1/m[1]
+proc; opt_clean; flatten; memory -nomap; memory_map; opt_clean
+miter -equiv -flatten -make_assert -ignore_gold_x ref_1 dut_1 mt_1
+miter -equiv -flatten -make_assert -ignore_gold_x ref_4 dut_4 mt_4
+miter -equiv -flatten -make_assert -ignore_gold_x ref_6 dut_6 mt_6
+miter -equiv -flatten -make_assert -ignore_gold_x ref_8 dut_8 mt_8
+miter -equiv -flatten -make_assert -ignore_gold_x ref_9 dut_9 mt_9
+miter -equiv -flatten -make_assert -ignore_gold_x ref_11 dut_11 mt_11
+sat -verify -prove-asserts -set-init-zero -seq 6 -enable_undef -set-def-inputs mt_1
+sat -verify -prove-asserts -set-init-zero -seq 6 -enable_undef -set-def-inputs mt_4
+sat -verify -prove-asserts -set-init-zero -seq 6 -enable_undef -set-def-inputs mt_6
+sat -verify -prove-asserts -set-init-zero -seq 6 -enable_undef -set-def-inputs mt_8
+sat -verify -prove-asserts -set-init-zero -seq 6 -enable_undef -set-def-inputs mt_9
+sat -verify -prove-asserts -set-init-zero -seq 6 -enable_undef -set-def-inputs mt_11

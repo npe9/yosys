@@ -5489,10 +5489,14 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 		// touched memories are forced into mem2reg. Runs after stage-1
 		// simplification so identifiers are scope-bound and generate loops
 		// are unrolled, but before the mem2reg scan below.
-		if (!flag_nomem2reg && !get_bool_attribute(ID::nomem2reg))
+		bool mem2reg_enabled = !flag_nomem2reg && !get_bool_attribute(ID::nomem2reg);
+		if (mem2reg_enabled)
 			rewrite_whole_array_refs(this);
 
-		if (!flag_nomem2reg && !get_bool_attribute(ID::nomem2reg))
+		// The scan runs even when mem2reg is off (read_verilog -nomem2reg,
+		// a module's nomem2reg attribute): a memory read after a blocking
+		// write in the same process (MEM2REG_FL_EQ2) must become registers,
+		// and one that stays a memory is refused below.
 		{
 			dict<AstNode*, pool<std::string>> mem2reg_places;
 			dict<AstNode*, uint32_t> mem2reg_candidates, dummy_proc_flags;
@@ -5502,6 +5506,8 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 			pool<AstNode*> mem2reg_set;
 			for (auto &it : mem2reg_candidates)
 			{
+				if (!mem2reg_enabled)
+					break;
 				AstNode *mem = it.first;
 				uint32_t memflags = it.second;
 				bool this_nomeminit = flag_nomeminit;
@@ -5570,6 +5576,8 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 			// name; so is its image `<intf>.a' in such a module (see
 			// intf_member_memory in ast.cc), whether or not it is accessed
 			for (auto &child : children) {
+				if (!mem2reg_enabled)
+					break;
 				if (!child || child->type != AST_MEMORY || child->get_bool_attribute(ID::nomem2reg))
 					continue;
 				if (type != AST_INTERFACE && !child->get_bool_attribute(ID(sv_intf_mem)))
@@ -5656,9 +5664,32 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 			}
 
 			AstNode* async_block = nullptr;
-			while (mem2reg_as_needed_pass2(mem2reg_set, this, nullptr, async_block)) { }
+			if (mem2reg_enabled)
+				while (mem2reg_as_needed_pass2(mem2reg_set, this, nullptr, async_block)) { }
 
-			mem2reg_remove(mem2reg_set);
+			// A memory read after a blocking write in the same process,
+			// other than an initial block (IEEE 1800-2017 10.4.1: the read
+			// sees the written value), that
+			// stays a memory (nomem2reg, more than 1024 entries, whole-array
+			// access) would read the old contents: its $memrd does not see
+			// the process's own $memwr. Refuse it rather than lower it wrong.
+			for (auto &it : mem2reg_candidates) {
+				if (!(it.second & AstNode::MEM2REG_FL_EQ2_PROC) || mem2reg_set.count(it.first))
+					continue;
+				AstNode *mem = it.first;
+				std::string places;
+				for (auto &place : mem2reg_places[mem])
+					places += (places.empty() ? "" : ", ") + place;
+				if (!flag_permissive)
+					log_file_error(mem->location.to_loc(),
+							"Memory `%s' is read after a blocking write in the same process, but it is kept as a memory (nomem2reg, more than 1024 entries, or a whole-array access), so the read would not see the write (IEEE 1800-2017 10.4.1). See %s.\n",
+							RTLIL::unescape_id(mem->str).c_str(), places.c_str());
+				degrade(mem->location.to_loc(), "Memory `%s' is read after a blocking write in the same process but kept as a memory; the read sees the contents before the write. See %s.\n",
+						RTLIL::unescape_id(mem->str).c_str(), places.c_str());
+			}
+
+			if (mem2reg_enabled)
+				mem2reg_remove(mem2reg_set);
 		}
 
 		while (simplify(const_fold, 2, width_hint, sign_hint)) { }
@@ -14130,6 +14161,10 @@ void AstNode::mem2reg_as_needed_pass1(dict<AstNode*, pool<std::string>> &mem2reg
 			mem2reg_places[mem].insert(stringf("%s:%d", RTLIL::encode_filename(*location.begin.filename), location.begin.line));
 			mem2reg_candidates[mem] |= AstNode::MEM2REG_FL_EQ2;
 		}
+		// an initial block's writes become the memory's initial contents,
+		// which a memory read does see: only other processes need mem2reg
+		if ((proc_flags[mem] & AstNode::MEM2REG_FL_EQ1) && !(flags & AstNode::MEM2REG_FL_INIT))
+			mem2reg_candidates[mem] |= AstNode::MEM2REG_FL_EQ2_PROC;
 	}
 
 	// also activate if requested, either by using mem2reg attribute or by declaring array as 'wire' instead of 'reg' or 'logic'

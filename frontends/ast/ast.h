@@ -262,6 +262,7 @@ namespace AST
 			MEM2REG_FL_CMPLX_LHS = 0x00002000,
 			MEM2REG_FL_CONST_LHS = 0x00004000,
 			MEM2REG_FL_VAR_LHS   = 0x00008000,
+			MEM2REG_FL_EQ2_PROC  = 0x00010000, // EQ2 outside an initial block
 
 			/* proc flags */
 			MEM2REG_FL_EQ1       = 0x01000000,

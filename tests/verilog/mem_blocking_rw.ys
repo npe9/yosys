@@ -1,0 +1,73 @@
+# A memory read after a blocking write in the same process: mem2reg (the
+# default for small memories) gives the LRM result; kept as a memory, it is
+# an error in strict mode (mem_blocking_rw_err.ys) and sv_degraded under
+# -permissive, for each way it can stay a memory.
+read_verilog -sv mem_blocking_rw.sv
+select -assert-none t:$memrd t:$memrd_v2
+proc; opt_clean; flatten; memory -nomap; memory_map; opt_clean
+miter -equiv -flatten -make_assert ref_s dut_s mt_s
+miter -equiv -flatten -make_assert ref_c dut_c mt_c
+miter -equiv -flatten -make_assert ref_l dut_l mt_l
+sat -verify -prove-asserts -set-init-zero -seq 4 -set-def-inputs mt_s
+sat -verify -prove-asserts -set-init-zero -seq 4 -set-def-inputs mt_c
+sat -verify -prove-asserts -set-init-zero -seq 4 -set-def-inputs mt_l
+design -reset
+
+# the nomem2reg attribute
+logger -expect warning "Memory `m' is read after a blocking write in the same process but kept as a memory" 1
+read_verilog -sv -permissive <<EOT
+module a(input clk, input [1:0] a, input [3:0] d, output reg [3:0] q);
+  (* nomem2reg *) reg [3:0] m [0:3];
+  always @(posedge clk) begin m[a] = d; q <= m[a]; end
+endmodule
+EOT
+select -assert-any A:sv_degraded
+logger -check-expected
+design -reset
+
+# read_verilog -nomem2reg
+logger -expect warning "Memory `m' is read after a blocking write in the same process but kept as a memory" 1
+read_verilog -sv -permissive -nomem2reg <<EOT
+module b(input [1:0] a, input [3:0] d, output reg [3:0] q);
+  reg [3:0] m [0:3];
+  always @* begin m[a] = d; q = m[a]; end
+endmodule
+EOT
+select -assert-any A:sv_degraded
+logger -check-expected
+design -reset
+
+# more than 1024 entries
+logger -expect warning "Memory `m' is read after a blocking write in the same process but kept as a memory" 1
+read_verilog -sv -permissive <<EOT
+module c(input clk, input [10:0] a, input [3:0] d, output reg [3:0] q);
+  reg [3:0] m [0:2047];
+  always @(posedge clk) begin m[a] = d; q <= m[a]; end
+endmodule
+EOT
+select -assert-any A:sv_degraded
+logger -check-expected
+design -reset
+
+# an initial block's writes become initial contents, which a kept memory's
+# read does see: not refused, and the read gives the written value
+read_verilog -sv <<EOT
+module e(output [7:0] o);
+  logic [7:0] mem [0:2047];
+  logic [7:0] a;
+  initial begin mem[123] = 125; a = mem[123]; end
+  assign o = a;
+endmodule
+EOT
+select -assert-none A:sv_degraded
+design -reset
+
+# a write and a read in different processes are not affected
+read_verilog -sv <<EOT
+module d(input clk, input [10:0] a, input [3:0] d, output reg [3:0] q);
+  reg [3:0] m [0:2047];
+  always @(posedge clk) m[a] = d;
+  always @(posedge clk) q <= m[a];
+endmodule
+EOT
+select -assert-none A:sv_degraded

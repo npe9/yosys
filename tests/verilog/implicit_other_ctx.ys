@@ -1,0 +1,38 @@
+# permissive: one degradation per use, the module is marked
+logger -expect warning "Identifier `\\undecl_clk' is not declared: only a continuous-assignment left-hand side or a port expression declares an implicit net" 1
+logger -expect warning "Identifier `\\undecl_l' is not declared: only a continuous-assignment" 1
+logger -expect warning "Identifier `\\undecl_s' is not declared: only a continuous-assignment" 1
+logger -expect warning "Identifier `\\undecl_p' is not declared: only a continuous-assignment" 1
+read_verilog -sv -formal -permissive implicit_other_ctx.sv
+select -assert-any A:sv_degraded E_evctl %i
+select -assert-any A:sv_degraded E_proc_lhs %i
+select -assert-any A:sv_degraded E_sysarg %i
+select -assert-any A:sv_degraded E_assert %i
+logger -check-expected
+design -reset
+
+# strict: the implicit-net contexts still read (port nets keep upstream's
+# implicit-wire warning)
+read_verilog -sv <<EOT
+module W_sub(input i, output o);
+  assign o = i;
+endmodule
+module W_ports(input a, output y);
+  assign lhs_net = a;
+  W_sub u(.i(port_in), .o(port_out));
+  and g(prim_out, a, prim_in);
+  assign y = lhs_net ^ port_out ^ prim_out;
+endmodule
+EOT
+hierarchy -top W_ports
+proc
+design -reset
+
+# strict: the event-control use is an error (each other context is the
+# same branch; the permissive block above checks every one)
+logger -expect error "Identifier `\\undecl_clk' is not declared: only a continuous-assignment" 1
+read_verilog -sv <<EOT
+module E_evctl(input a, output reg q);
+  always @(posedge undecl_clk) q <= a;
+endmodule
+EOT

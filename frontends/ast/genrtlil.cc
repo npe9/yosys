@@ -2061,18 +2061,25 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 						// identifier: a degradation (an error on a strict read;
 						// it reads a free wire). So is one read on the right
 						// of a continuous assignment, or in a condition (an
-						// if or case selector, a case-item expression). Other
-						// reads (event controls, procedural LHS, task
-						// arguments) keep upstream's leniency below.
+						// if or case selector, a case-item expression), and,
+						// since r3, every other use (event controls, a
+						// procedural LHS, task arguments, assertions). Dotted,
+						// generate-prefixed and system names keep upstream's
+						// leniency below.
 						AstNode *proc_read = nullptr, *other_read = nullptr;
 						const char *other_ctx = nullptr;
+						// an undotted design name that neither context
+						// declares, in any remaining use (r3: an event
+						// control, a procedural LHS, a task or system-task
+						// argument, an assertion)
+						bool undeclared = false;
 						// `mem[-1]': an element name made by the lowering (a
 						// memory turned into registers loses negative-index
 						// elements), not a source identifier
 						bool elem_name = str.find('[') != std::string::npos;
 						// declarations this frontend drops leave the same
 						// free wire: say so rather than claim the source wrong
-						const char *lost_decl_hint = " If it is declared (a specparam, a foreach loop variable), this frontend lost that declaration.";
+						const char *lost_decl_hint = " If it is declared (a specparam, a foreach loop variable, a pattern variable `.v'), this frontend lost that declaration.";
 						bool port_net = false;
 						// system names read without parentheses (`$time`,
 						// `$realtime`) and a class `new` are not identifiers
@@ -2163,6 +2170,7 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 							if (!port_net && !proc_read)
 								for (auto &ch : current_ast_mod->children)
 									scan_other(ch.get(), false);
+							undeclared = !port_net;
 						}
 						if (proc_read != nullptr) {
 							if (elem_name)
@@ -2174,6 +2182,15 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 								degrade(other_read->location.to_loc(), "Array element `%s' did not resolve to a declared element (a lowering failure, e.g. a negative index into a memory turned into registers): it is read %s and reads an undriven wire.\n", str.c_str(), other_ctx);
 							else
 								degrade(other_read->location.to_loc(), "Identifier `%s' is not declared: it is read %s, which does not declare an implicit net (IEEE 1800-2017 6.10); it reads an undriven wire.%s\n", str.c_str(), other_ctx, lost_decl_hint);
+						} else if (undeclared) {
+							// IEEE 1800-2017 6.10: no other use declares an
+							// implicit net either (an event control, a
+							// procedural LHS, a task or system-task argument,
+							// an assertion expression)
+							if (elem_name)
+								degrade(location.to_loc(), "Array element `%s' did not resolve to a declared element (a lowering failure): it is used where it reads or drives an undriven wire.\n", str.c_str());
+							else
+								degrade(location.to_loc(), "Identifier `%s' is not declared: only a continuous-assignment left-hand side or a port expression declares an implicit net (IEEE 1800-2017 6.10), and it is used elsewhere (an event control, a procedural assignment's left-hand side, a task or system-task argument, an assertion); it is an undriven or unread wire.%s\n", str.c_str(), lost_decl_hint);
 						} else
 						// upstream's own leniency under `default_nettype wire`;
 						// dotted names included: interface-port members

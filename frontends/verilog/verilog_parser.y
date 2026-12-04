@@ -901,6 +901,24 @@
 		return n;
 	}
 
+	// IEEE 1800-2017 11.9 / 12.6: `tagged member [payload]'
+	static std::unique_ptr<AstNode> mk_tagged(Location loc, const std::string &member, std::unique_ptr<AstNode> payload)
+	{
+		auto node = mk_sva(loc, "tagged");
+		node->set_attribute(ID(sv_tag_member), AstNode::mkconst_str(loc, member));
+		if (payload)
+			node->children.push_back(std::move(payload));
+		return node;
+	}
+
+	// a pattern variable `.v' (IEEE 1800-2017 12.6)
+	static std::unique_ptr<AstNode> mk_pattern_var(Location loc, const std::string &name)
+	{
+		auto node = mk_sva(loc, "pbind");
+		node->set_attribute(ID(sv_pattern_var), AstNode::mkconst_str(loc, name));
+		return node;
+	}
+
 	// Detach a begin/end statement block that just registered itself as the
 	// last child of the enclosing context, so it can be handed to an
 	// assertion as its action instead of leaking into the module.
@@ -4364,7 +4382,7 @@ member_type_token:
 			// sketchy!
 			extra->ast_stack.push_back(extra->astbuf2.release());
 			extra->astbuf2 = std::move($2);
-		} struct_body  {
+		} opt_tagged struct_body  {
 			extra->astbuf1 = std::move(extra->astbuf2);
 			// recover state
 			extra->astbuf2.reset(extra->ast_stack.back());
@@ -4375,13 +4393,13 @@ member_type_token:
 			// member.  The struct becomes a hidden typedef in the enclosing
 			// scope and the member `T [15:0] BLOCK', the typedef'd form
 			// that sizes and selects packed arrays of structs.
-			if ($6) {
+			if ($7) {
 				std::string tname = stringf("\\__sv_anon_member_%zx_%d",
 						std::hash<std::string>{}(@$.begin.filename ? *@$.begin.filename : std::string()), ++extra->anon_struct_count);
 				extra->addTypedefNode(&tname, std::move(extra->astbuf1));
 				extra->astbuf1 = std::make_unique<AstNode>(@$, AST_STRUCT_ITEM);
 				extra->addWiretypeNode(&tname, extra->astbuf1.get());
-				auto range = checkRange(extra->astbuf1.get(), std::move($6));
+				auto range = checkRange(extra->astbuf1.get(), std::move($7));
 				if (range)
 					extra->astbuf1->children.push_back(std::move(range));
 			}
@@ -6576,6 +6594,9 @@ case_matches_item:
 		auto match = mk_sva(@1, "meq");
 		match->children.push_back(cas->children[0]->clone());
 		match->children.push_back(std::move($1));
+		// the case kind (case / casex / casez) decides how a tagged
+		// pattern compares x and z bits (IEEE 1800-2017 12.6.1)
+		match->set_attribute(ID(sv_match_kind), AstNode::mkconst_int(@1, extra->case_type_stack.at(extra->case_type_stack.size() - 2), false));
 		if ($2) {
 			match = std::make_unique<AstNode>(@$, AST_LOGIC_AND, std::move(match), std::move($2));
 		}
@@ -7549,21 +7570,28 @@ basic_expr:
 		// empty concatenation, accepted by slang/VCS, e.g. `bit x[] = {};`
 		$$ = std::make_unique<AstNode>(@$, AST_CONCAT);
 	} |
+	// IEEE 1800-2017 11.9 / 12.6: a tagged union expression or pattern
+	// `tagged member [payload]' is kept as AST_SVA "tagged" (member name
+	// in sv_tag_member); simplify lowers it by the union's layout: as the
+	// right-hand side of a procedural assignment (writes tag and payload)
+	// or as a `matches' pattern (tag compare, member patterns, pattern
+	// variable bindings), and refuses it anywhere else.
 	TOK_TAGGED TOK_ID TOK_LPAREN expr TOK_RPAREN {
-		// tagged union pattern `tagged member(value)` (simulation-only
-		// construct): the tag bits are not modeled, the payload is kept
-		$$ = std::move($4);
+		$$ = mk_tagged(@$, *$2, std::move($4));
 	} |
 	TOK_TAGGED TOK_ID OP_CAST TOK_LCURL member_pattern_list optional_comma TOK_RCURL {
-		// IEEE 1800-2009 12.6.1: tagged union pattern with struct member
-		// pattern `tagged member '{...}` (simulation-only construct):
-		// approximated as match-anything
-		$$ = AstNode::mkconst_int(@$, 1, false);
+		$$ = mk_tagged(@$, *$2, std::move($5));
+	} |
+	TOK_TAGGED TOK_ID TOK_DOT TOK_ID {
+		// `tagged member .v': binds the member value to pattern variable v
+		$$ = mk_tagged(@$, *$2, mk_pattern_var(@3, *$4));
+	} |
+	TOK_TAGGED TOK_ID TOK_WILDCARD_CONNECT {
+		$$ = mk_tagged(@$, *$2, mk_sva(@3, "pwild"));
 	} |
 	TOK_TAGGED TOK_ID {
-		// tag-only value `tagged member` for a member without a payload
-		// (simulation-only construct): the tag bits are not modeled
-		$$ = AstNode::mkconst_int(@$, 0, false);
+		// tag-only value `tagged member' for a void member
+		$$ = mk_tagged(@$, *$2, nullptr);
 	} |
 	TOK_ID rvalue {
 		// Class copy-constructor call `new <expr>` (IEEE 8.12): `new` lexes
@@ -8077,9 +8105,13 @@ member_pattern_list:
 		$$->children.push_back(std::move($1));
 	} |
 	TOK_DOT TOK_ID {
-		// `.id` binds the member to a pattern variable; bindings are not modeled
+		// `.id' binds the member to a pattern variable (IEEE 1800-2017 12.6)
 		$$ = std::make_unique<AstNode>(@$, AST_ASSIGN_PATTERN);
-		$$->children.push_back(AstNode::mkconst_int(@2, 1, false));
+		$$->children.push_back(mk_pattern_var(@1, *$2));
+	} |
+	TOK_WILDCARD_CONNECT {
+		$$ = std::make_unique<AstNode>(@$, AST_ASSIGN_PATTERN);
+		$$->children.push_back(mk_sva(@1, "pwild"));
 	} |
 	member_pattern_list TOK_COMMA expr {
 		$$ = std::move($1);
@@ -8087,7 +8119,11 @@ member_pattern_list:
 	} |
 	member_pattern_list TOK_COMMA TOK_DOT TOK_ID {
 		$$ = std::move($1);
-		$$->children.push_back(AstNode::mkconst_int(@3, 1, false));
+		$$->children.push_back(mk_pattern_var(@3, *$4));
+	} |
+	member_pattern_list TOK_COMMA TOK_WILDCARD_CONNECT {
+		$$ = std::move($1);
+		$$->children.push_back(mk_sva(@3, "pwild"));
 	};
 
 integral_number:

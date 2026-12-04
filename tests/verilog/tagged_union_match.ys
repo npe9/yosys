@@ -1,0 +1,75 @@
+# Tagged unions (IEEE 1800-2017 7.3.2, 11.9) and pattern matching (12.6):
+# construction writes the tag (the member's index, above the widest
+# member) and the payload; a tagged pattern compares the tag, matches the
+# member patterns and binds the pattern variables in the item's statement,
+# the if's true branch or the conditional expression's true value.
+# Before, the pattern variables were dropped (an undeclared-name error),
+# a tagged pattern matched anything and construction left the tag 0.
+read_verilog -sv tagged_union_match.sv
+select -assert-none A:sv_degraded
+prep -top tagged_match
+sat -verify -prove ok 1
+design -reset
+read_verilog -sv tagged_union_match.sv
+prep -top tagged_nested
+async2sync
+sat -verify -prove ok 1 -seq 4 -set-init-zero
+design -reset
+
+# the tag width counts struct and union members: three struct members need
+# two tag bits (one bit before, so members 0 and 2 shared a tag)
+read_verilog -sv <<EOT
+module w(output [31:0] o);
+  typedef union tagged {
+    struct { bit [3:0] p, q; } a;
+    struct { bit [7:0] p, q; } b;
+    struct { bit [7:0] p, q; } c;
+  } u;
+  assign o = $bits(u);
+endmodule
+EOT
+prep
+sat -verify -prove o 18
+design -reset
+
+# a pattern variable of a void member's sibling, used in the filter
+read_verilog -sv <<EOT
+module f(input [7:0] d, input s, output logic [7:0] o, output ok);
+  typedef union tagged { void None; bit [7:0] Some; } opt;
+  opt v;
+  always_comb begin
+    if (s) v = tagged Some (d); else v = tagged None;
+    o = 0;
+    case (v) matches
+      tagged Some .n &&& (n > 8'd100) : o = n;
+      tagged None : o = 8'd1;
+    endcase
+  end
+  assign ok = o == (s ? (d > 100 ? d : 0) : 1);
+endmodule
+EOT
+prep
+sat -verify -prove ok 1
+design -reset
+
+# `?' in a constant pattern is z: a don't care for casez, compared as is
+# by case (two-state values never equal z, so the item never matches)
+read_verilog -sv <<EOT
+module q(input [3:0] d, output logic oz, oc, output ok);
+  typedef union tagged { void None; bit [3:0] Some; } opt;
+  opt v;
+  always_comb begin
+    v = tagged Some (d);
+    oz = 0; oc = 0;
+    casez (v) matches
+      tagged Some (4'b1?0?) : oz = 1;
+    endcase
+    case (v) matches
+      tagged Some (4'b1?0?) : oc = 1;
+    endcase
+  end
+  assign ok = oz == (d[3] && !d[1]) && !oc;
+endmodule
+EOT
+prep
+sat -verify -prove ok 1

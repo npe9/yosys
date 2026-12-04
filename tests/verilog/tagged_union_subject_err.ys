@@ -1,0 +1,15 @@
+# a tagged pattern matched against a value that is not a tagged union
+logger -expect error "Tagged pattern `tagged a' is matched against a value that is not a tagged union" 1
+read_verilog -sv <<EOT
+module bad(input [7:0] d, output logic [7:0] o);
+  typedef struct packed { bit [3:0] a, b; } s_t;
+  s_t s;
+  always_comb begin
+    s = d;
+    o = 0;
+    case (s) matches
+      tagged a .x : o = 8'(x);
+    endcase
+  end
+endmodule
+EOT

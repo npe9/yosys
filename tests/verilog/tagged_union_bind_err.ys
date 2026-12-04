@@ -1,0 +1,13 @@
+# a pattern variable bound where nothing can use it (a match inside a
+# larger expression) is refused rather than dropped
+logger -expect error "Pattern variable `n' is bound where it cannot be used" 1
+read_verilog -sv <<EOT
+module bad(input [31:0] d, output logic o);
+  typedef union tagged { void Invalid; int Valid; } vint;
+  vint v;
+  always_comb begin
+    v = tagged Valid (d);
+    o = (v matches tagged Valid .n) && d[0];
+  end
+endmodule
+EOT

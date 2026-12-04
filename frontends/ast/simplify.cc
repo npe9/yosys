@@ -1363,6 +1363,21 @@ static void foreach_array_position(AstNode *mem, std::function<void(const std::v
 	}
 }
 
+// the tag width of a tagged union (IEEE 1800-2017 7.3.2): enough bits for
+// the index of every member, a void member and a struct or union member
+// included
+static int tagged_union_tag_bits(AstNode *snode)
+{
+	int nmembers = 0;
+	for (auto &child : snode->children)
+		if (child && (child->type == AST_STRUCT_ITEM || child->type == AST_STRUCT || child->type == AST_UNION))
+			nmembers++;
+	int tag_bits = 1;
+	while ((1 << tag_bits) < nmembers)
+		tag_bits++;
+	return tag_bits;
+}
+
 static int size_packed_struct(AstNode *snode, int base_offset)
 {
 	// Struct members will be laid out in the structure contiguously from left to right.
@@ -1512,16 +1527,8 @@ static int size_packed_struct(AstNode *snode, int base_offset)
 
 	// tagged unions (IEEE 1800-2017 7.3.2) carry an implicit tag encoding
 	// the active member, stored ahead of the member bits
-	if (snode->attributes.count(ID::sv_tagged)) {
-		int nmembers = 0;
-		for (auto &child : snode->children)
-			if (child && child->type == AST_STRUCT_ITEM)
-				nmembers++;
-		int tag_bits = 1;
-		while ((1 << tag_bits) < nmembers)
-			tag_bits++;
-		width += tag_bits;
-	}
+	if (snode->attributes.count(ID::sv_tagged))
+		width += tagged_union_tag_bits(snode);
 
 	snode->range_right = base_offset;
 	snode->range_left = base_offset + width - 1;
@@ -4302,6 +4309,412 @@ static std::unique_ptr<AstNode> mem2reg_self_index(std::unique_ptr<AstNode> idx,
 	return std::make_unique<AstNode>(loc, AST_TO_SIGNED, std::move(cat));
 }
 
+// ---- tagged unions: construction and pattern matching (IEEE 1800-2017
+// 7.3.2, 11.9, 12.6). The layout (size_packed_struct) stores the members
+// from bit 0 of the union and the tag, the member's index in declaration
+// order, in the bits above the widest member.
+
+static bool is_pattern_node(const AstNode *n)
+{
+	return n && n->type == AST_SVA && (n->str == "tagged" || n->str == "pbind" || n->str == "pwild");
+}
+
+// a pattern that needs the tagged/structure lowering (not a constant)
+static bool contains_pattern_node(const AstNode *n)
+{
+	if (!n)
+		return false;
+	if (is_pattern_node(n))
+		return true;
+	for (auto &c : n->children)
+		if (contains_pattern_node(c.get()))
+			return true;
+	return false;
+}
+
+static std::string tag_member_name(const AstNode *n)
+{
+	auto it = n->attributes.find(ID(sv_tag_member));
+	return it != n->attributes.end() && it->second ? it->second->str : std::string();
+}
+
+static std::string pattern_var_name(const AstNode *n)
+{
+	auto it = n->attributes.find(ID(sv_pattern_var));
+	return it != n->attributes.end() && it->second ? it->second->str : std::string();
+}
+
+// A packed variable that holds a struct or a tagged union and is accessed
+// through its bit offsets: `name' is a variable or a member path
+// (`s.u'); `base' is the variable's wire and `tnode' the type node of
+// `name', whose range_left/range_right are bit offsets into `base'.
+static bool tagged_resolve(const std::string &name, std::string &base, AstNode *&tnode)
+{
+	if (name.empty() || !current_scope.count(name))
+		return false;
+	size_t dot = name.find('.');
+	base = dot == std::string::npos ? name : name.substr(0, dot);
+	if (!current_scope.count(base))
+		return false;
+	AstNode *w = current_scope.at(base);
+	if (!w || w->type != AST_WIRE)
+		return false;
+	AstNode *top = resolve_wiretype_struct(w);
+	if (!top || !top->range_valid || top->range_right != 0)
+		return false;
+	// the wire must be exactly one struct (no packed array of it)
+	if (!w->range_valid || w->range_right != 0 || w->range_left != top->range_left)
+		return false;
+	if (dot == std::string::npos) {
+		tnode = top;
+		return true;
+	}
+	AstNode *m = current_scope.at(name);
+	if (!m || (m->type != AST_STRUCT && m->type != AST_UNION && m->type != AST_STRUCT_ITEM) || !m->range_valid)
+		return false;
+	tnode = m;
+	return true;
+}
+
+static std::unique_ptr<AstNode> tagged_sel(AstSrcLocType loc, const std::string &base, int hi, int lo)
+{
+	auto id = std::make_unique<AstNode>(loc, AST_IDENTIFIER);
+	id->str = base;
+	id->children.push_back(std::make_unique<AstNode>(loc, AST_RANGE,
+			AstNode::mkconst_int(loc, hi, true), AstNode::mkconst_int(loc, lo, true)));
+	return id;
+}
+
+// the bit offsets of the tag of tagged union `u'
+static void tagged_tag_range(AstNode *u, int &hi, int &lo)
+{
+	hi = u->range_left;
+	lo = u->range_left - tagged_union_tag_bits(u) + 1;
+}
+
+// member `m' of tagged union `u': its node and index (the tag value)
+static AstNode *tagged_member(AstNode *u, const std::string &m, int &index)
+{
+	index = 0;
+	for (auto &c : u->children) {
+		if (!c || (c->type != AST_STRUCT_ITEM && c->type != AST_STRUCT && c->type != AST_UNION))
+			continue;
+		// member names are kept without the leading backslash
+		if (c->str == m || "\\" + c->str == m)
+			return c.get();
+		index++;
+	}
+	return nullptr;
+}
+
+static std::string type_desc(const std::string &name)
+{
+	return name.empty() ? std::string("the value") : "`" + std::string(name[0] == '\\' ? name.substr(1) : name) + "'";
+}
+
+struct PatternBind {
+	std::string name;
+	int hi, lo;
+	bool is_signed;
+};
+
+// Lower pattern `pat' matched against the bits of type node `tnode' in
+// `base' (IEEE 1800-2017 12.6): returns the 1-bit match condition and
+// appends the pattern variables to `binds'. `kind' is 0 (case, if,
+// conditional expression), 'z' (casez: z bits of a constant are don't
+// cares) or 'x' (casex: x and z bits are don't cares).
+static std::unique_ptr<AstNode> lower_pattern(AstNode *pat, const std::string &base, AstNode *tnode, int kind, std::vector<PatternBind> &binds)
+{
+	auto loc = pat->location;
+	int hi = tnode->range_left, lo = tnode->range_right;
+	if (pat->type == AST_SVA && pat->str == "pbind") {
+		std::string v = pattern_var_name(pat);
+		for (auto &b : binds)
+			if (b.name == v)
+				pat->input_error("Pattern variable `%s' is used more than once in one pattern (IEEE 1800-2017 12.6).\n", v.c_str() + 1);
+		if (hi < lo)
+			pat->input_error("Pattern variable `%s' binds a void member.\n", v.c_str() + 1);
+		binds.push_back({v, hi, lo, tnode->is_signed});
+		return AstNode::mkconst_int(loc, 1, false, 1);
+	}
+	if (pat->type == AST_SVA && pat->str == "pwild")
+		return AstNode::mkconst_int(loc, 1, false, 1);
+	if (pat->type == AST_SVA && pat->str == "tagged") {
+		std::string m = tag_member_name(pat);
+		if (tnode->type != AST_UNION || !tnode->attributes.count(ID::sv_tagged))
+			pat->input_error("Tagged pattern `tagged %s' is matched against a value that is not a tagged union.\n", m.c_str() + 1);
+		int index;
+		AstNode *mem = tagged_member(tnode, m, index);
+		if (!mem)
+			pat->input_error("Tagged union has no member `%s'.\n", m.c_str() + 1);
+		int thi, tlo;
+		tagged_tag_range(tnode, thi, tlo);
+		auto cond = std::make_unique<AstNode>(loc, AST_EQ, tagged_sel(loc, base, thi, tlo),
+				AstNode::mkconst_int(loc, index, false, thi - tlo + 1));
+		bool is_void = mem->attributes.count(ID::sv_void_member) > 0;
+		if (is_void && !pat->children.empty())
+			pat->input_error("Tagged pattern `tagged %s' has a member pattern, but `%s' is a void member.\n", m.c_str() + 1, m.c_str() + 1);
+		if (!is_void && pat->children.empty())
+			pat->input_error("Tagged pattern `tagged %s' has no member pattern (IEEE 1800-2017 12.6: only a void member omits it).\n", m.c_str() + 1);
+		if (!is_void) {
+			auto sub = lower_pattern(pat->children[0].get(), base, mem, kind, binds);
+			cond = std::make_unique<AstNode>(loc, AST_LOGIC_AND, std::move(cond), std::move(sub));
+		}
+		return cond;
+	}
+	if (pat->type == AST_ASSIGN_PATTERN && contains_pattern_node(pat)) {
+		if (tnode->type != AST_STRUCT)
+			pat->input_error("Structure pattern '{...} is matched against a value that is not a structure.\n");
+		std::vector<AstNode *> members;
+		for (auto &c : tnode->children)
+			if (c && (c->type == AST_STRUCT_ITEM || c->type == AST_STRUCT || c->type == AST_UNION))
+				members.push_back(c.get());
+		if (GetSize(pat->children) != GetSize(members))
+			pat->input_error("Structure pattern has %d member patterns, the structure has %d members.\n", GetSize(pat->children), GetSize(members));
+		std::unique_ptr<AstNode> cond;
+		for (int i = 0; i < GetSize(members); i++) {
+			AstNode *item = pat->children[i].get();
+			if (item->attributes.count(ID(sv_member)))
+				item->input_error("Structure pattern with member names is not supported.\n");
+			auto sub = lower_pattern(item, base, members[i], kind, binds);
+			cond = cond ? std::make_unique<AstNode>(loc, AST_LOGIC_AND, std::move(cond), std::move(sub)) : std::move(sub);
+		}
+		return cond ? std::move(cond) : AstNode::mkconst_int(loc, 1, false, 1);
+	}
+	// a constant expression pattern: equal to the member value, the
+	// constant converted to the member's width as by an assignment
+	if (contains_pattern_node(pat))
+		pat->input_error("Unsupported pattern form.\n");
+	auto c = pat->clone();
+	while (c->simplify(true, 1, -1, false)) { }
+	if (c->type != AST_CONSTANT)
+		pat->input_error("A constant pattern must be a constant expression (IEEE 1800-2017 12.6).\n");
+	int w = hi - lo + 1;
+	RTLIL::Const k = c->bitsAsConst(w, c->is_signed);
+	std::vector<RTLIL::State> mask(w, RTLIL::State::S1);
+	bool masked = false;
+	for (int i = 0; i < w; i++) {
+		RTLIL::State b = k[i];
+		// `?' is z: a don't care for casez and casex only
+		bool is_z = b == RTLIL::State::Sz || b == RTLIL::State::Sa;
+		bool wild = (kind == 'z' && is_z) || (kind == 'x' && (is_z || b == RTLIL::State::Sx));
+		if (wild) {
+			mask[i] = RTLIL::State::S0;
+			k.set(i, RTLIL::State::S0);
+			masked = true;
+		}
+	}
+	// a compared x or z bit: under case, if and ?: the pattern compares
+	// exactly, and a two-state value never equals x or z (the formal
+	// model has no x or z values; $eqx with an x/z constant is not
+	// modeled as unequal by every consumer)
+	for (int i = 0; i < w; i++)
+		if (k[i] != RTLIL::State::S0 && k[i] != RTLIL::State::S1) {
+			log_file_warning(pat->location.to_loc(), "Constant pattern has an x or z bit compared exactly (use casez or casex for don't cares): it never matches a two-state value.\n");
+			return AstNode::mkconst_int(loc, 0, false, 1);
+		}
+	std::unique_ptr<AstNode> lhs = tagged_sel(loc, base, hi, lo);
+	if (masked)
+		lhs = std::make_unique<AstNode>(loc, AST_BIT_AND, std::move(lhs), AstNode::mkconst_bits(loc, mask, false));
+	return std::make_unique<AstNode>(loc, AST_EQX, std::move(lhs), AstNode::mkconst_bits(loc, k.to_bits(), false));
+}
+
+// the subject of `x matches pattern': a variable or member path holding
+// a struct or tagged union
+static void pattern_subject(AstNode *m, std::string &base, AstNode *&tnode)
+{
+	AstNode *subj = m->children[0].get();
+	if (subj->type != AST_IDENTIFIER || !subj->children.empty() || !tagged_resolve(subj->str, base, tnode))
+		m->input_error("Pattern matching is only supported on a variable (or a member of one) of a packed structure or tagged union type.\n");
+}
+
+// `x matches pattern' with a tagged or structure pattern: its match
+// condition and the pattern variables it binds
+static std::unique_ptr<AstNode> lower_match(AstNode *m, std::vector<PatternBind> &binds)
+{
+	std::string base;
+	AstNode *tnode = nullptr;
+	pattern_subject(m, base, tnode);
+	int kind = 0;
+	if (m->attributes.count(ID(sv_match_kind)))
+		kind = m->attributes.at(ID(sv_match_kind))->integer;
+	auto cond = lower_pattern(m->children[1].get(), base, tnode, kind, binds);
+	cond->location = m->location;
+	return cond;
+}
+
+static bool is_pattern_match(const AstNode *n)
+{
+	return n && n->type == AST_SVA && n->str == "meq" && GetSize(n->children) >= 2 && contains_pattern_node(n->children[1].get());
+}
+
+// the read of a bound pattern variable in an expression: the member bits
+static std::unique_ptr<AstNode> bind_value(AstSrcLocType loc, const std::string &base, const PatternBind &b)
+{
+	auto sel = tagged_sel(loc, base, b.hi, b.lo);
+	if (b.is_signed)
+		sel = std::make_unique<AstNode>(loc, AST_TO_SIGNED, std::move(sel));
+	return sel;
+}
+
+// replace reads of the pattern variables in expression `e' by the bits
+// they are bound to (a filter after &&&, a conditional expression's
+// true branch: the subject cannot change while they are evaluated)
+static void substitute_binds(std::unique_ptr<AstNode> &e, const std::string &base, const std::vector<PatternBind> &binds)
+{
+	if (!e)
+		return;
+	if (e->type == AST_IDENTIFIER) {
+		for (auto &b : binds)
+			if (e->str == b.name) {
+				if (!e->children.empty())
+					e->input_error("A select of pattern variable `%s' in an expression is not supported.\n", b.name.c_str() + 1);
+				e = bind_value(e->location, base, b);
+				return;
+			}
+	}
+	for (auto &c : e->children)
+		substitute_binds(c, base, binds);
+}
+
+// statement `body' runs when a pattern matched: a block that declares the
+// pattern variables and assigns them the matched members first
+static std::unique_ptr<AstNode> bind_block(AstSrcLocType loc, const std::string &base, const std::vector<PatternBind> &binds, std::unique_ptr<AstNode> body)
+{
+	if (binds.empty())
+		return body;
+	auto blk = std::make_unique<AstNode>(loc, AST_BLOCK);
+	blk->str = stringf("$unnamed_block$%d", autoidx++);
+	for (auto &b : binds) {
+		auto w = std::make_unique<AstNode>(loc, AST_WIRE, make_range(loc, b.hi - b.lo, 0));
+		w->str = b.name;
+		w->is_reg = true;
+		w->is_logic = true;
+		w->is_signed = b.is_signed;
+		blk->children.push_back(std::move(w));
+	}
+	for (auto &b : binds) {
+		auto id = std::make_unique<AstNode>(loc, AST_IDENTIFIER);
+		id->str = b.name;
+		blk->children.push_back(std::make_unique<AstNode>(loc, AST_ASSIGN_EQ, std::move(id), tagged_sel(loc, base, b.hi, b.lo)));
+	}
+	blk->children.push_back(std::move(body));
+	return blk;
+}
+
+// Lower the pattern matches of a `case (x) matches' statement, an `if'
+// whose condition is `x matches p', or a conditional expression
+// `x matches p ? a : b' before anything in it is simplified, so that the
+// pattern variables are declared where they are used. Returns true when
+// something changed.
+static bool lower_pattern_statement(AstNode *node)
+{
+	bool changed = false;
+	// a case-matches item, or an if (else-if) branch: AST_COND whose
+	// condition is (or starts with, before &&&) a pattern match
+	auto lower_cond = [&](std::unique_ptr<AstNode> &cond, std::unique_ptr<AstNode> *body) {
+		std::unique_ptr<AstNode> *mref = &cond;
+		std::unique_ptr<AstNode> *filter = nullptr;
+		if ((*mref)->type == AST_REDUCE_BOOL && GetSize((*mref)->children) == 1)
+			mref = &(*mref)->children[0];
+		if ((*mref)->type == AST_LOGIC_AND && GetSize((*mref)->children) == 2 && is_pattern_match((*mref)->children[0].get())) {
+			filter = &(*mref)->children[1];
+			mref = &(*mref)->children[0];
+		}
+		if (!is_pattern_match(mref->get()))
+			return;
+		std::vector<PatternBind> binds;
+		std::string base;
+		AstNode *tnode;
+		pattern_subject(mref->get(), base, tnode);
+		auto mc = lower_match(mref->get(), binds);
+		*mref = std::move(mc);
+		if (filter)
+			substitute_binds(*filter, base, binds);
+		if (!binds.empty()) {
+			if (!body)
+				cond->input_error("Pattern variables are bound here, but there is no statement to bind them in.\n");
+			*body = bind_block((*body)->location, base, binds, std::move(*body));
+		}
+		changed = true;
+	};
+	if (node->type == AST_CASE) {
+		if (node->str == "\\matches") {
+			for (size_t i = 1; i < node->children.size(); i++) {
+				AstNode *c = node->children[i].get();
+				if (c->type == AST_COND && GetSize(c->children) == 2)
+					lower_cond(c->children[0], &c->children[1]);
+			}
+		} else if (!node->children.empty()) {
+			// if: the condition is the case expression, the then branch the
+			// first item; a parallel `else if' chain has it in each item
+			if (GetSize(node->children) >= 2 && node->children[1]->type == AST_COND && GetSize(node->children[1]->children) == 2)
+				lower_cond(node->children[0], &node->children[1]->children[1]);
+			for (size_t i = 1; i < node->children.size(); i++) {
+				AstNode *c = node->children[i].get();
+				if (c->type == AST_COND && GetSize(c->children) == 2 && c->children[0]->type != AST_CONSTANT)
+					lower_cond(c->children[0], &c->children[1]);
+			}
+		}
+	} else if (node->type == AST_TERNARY && GetSize(node->children) == 3) {
+		std::unique_ptr<AstNode> *mref = &node->children[0];
+		if ((*mref)->type == AST_REDUCE_BOOL && GetSize((*mref)->children) == 1)
+			mref = &(*mref)->children[0];
+		if (is_pattern_match(mref->get())) {
+			std::vector<PatternBind> binds;
+			std::string base;
+			AstNode *tnode;
+			pattern_subject(mref->get(), base, tnode);
+			*mref = lower_match(mref->get(), binds);
+			substitute_binds(node->children[1], base, binds);
+			changed = true;
+		}
+	}
+	return changed;
+}
+
+// `lhs = tagged m payload' (procedural, blocking or nonblocking): write
+// the payload into member m, then the tag and the bits above the member
+static void construct_tagged(AstNode *assign, const std::string &lhs, AstNode *val, std::vector<std::unique_ptr<AstNode>> &stmts)
+{
+	auto loc = assign->location;
+	std::string base;
+	AstNode *u = nullptr;
+	std::string m = tag_member_name(val);
+	if (!tagged_resolve(lhs, base, u) || u->type != AST_UNION || !u->attributes.count(ID::sv_tagged))
+		val->input_error("Tagged union expression `tagged %s' is only supported as the value assigned to a variable (or a member of one) of a tagged union type, and %s is not one.\n", m.c_str() + 1, type_desc(lhs).c_str());
+	int index;
+	AstNode *mem = tagged_member(u, m, index);
+	if (!mem)
+		val->input_error("Tagged union %s has no member `%s'.\n", type_desc(lhs).c_str(), m.c_str() + 1);
+	bool is_void = mem->attributes.count(ID::sv_void_member) > 0;
+	if (is_void && !val->children.empty())
+		val->input_error("`tagged %s' has a value, but `%s' is a void member.\n", m.c_str() + 1, m.c_str() + 1);
+	if (!is_void && val->children.empty())
+		val->input_error("`tagged %s' has no value (only a void member omits it).\n", m.c_str() + 1);
+	if (!is_void) {
+		AstNode *p = val->children[0].get();
+		if (contains_pattern_node(p) && !(p->type == AST_SVA && p->str == "tagged"))
+			p->input_error("A pattern (`.v', `.*') is not a value.\n");
+		std::string mname = lhs + "." + mem->str;
+		if (p->type == AST_SVA && p->str == "tagged")
+			construct_tagged(assign, mname, p, stmts);
+		else {
+			auto id = std::make_unique<AstNode>(loc, AST_IDENTIFIER);
+			id->str = mname;
+			stmts.push_back(std::make_unique<AstNode>(loc, assign->type, std::move(id), p->clone()));
+		}
+	}
+	int thi, tlo;
+	tagged_tag_range(u, thi, tlo);
+	int lo = is_void ? u->range_right : mem->range_left + 1;
+	RTLIL::Const v(index, thi - tlo + 1);
+	std::vector<RTLIL::State> bits(tlo - lo, RTLIL::State::S0);
+	for (int i = 0; i < GetSize(v); i++)
+		bits.push_back(v[i]);
+	stmts.push_back(std::make_unique<AstNode>(loc, assign->type, tagged_sel(loc, base, thi, lo), AstNode::mkconst_bits(loc, bits, false)));
+}
+
 bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hint)
 {
 	{
@@ -4380,6 +4793,31 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 		std::string k = attributes.at(ID(sv_strkey))->str;
 		attributes.erase(ID(sv_strkey));
 		degrade(location.to_loc(), "Assignment pattern item with the string key %s (an associative-array literal) is not modeled.\n", k.c_str());
+	}
+
+	// tagged unions and pattern matching (IEEE 1800-2017 11.9, 12.6): the
+	// pattern variables of a case-matches item, an if or a conditional
+	// expression are declared before the statement or expression using
+	// them is simplified; `lhs = tagged m v' writes payload and tag
+	if ((type == AST_CASE || type == AST_TERNARY) && lower_pattern_statement(this))
+		fixup_hierarchy_flags(true);
+	if ((type == AST_ASSIGN_EQ || type == AST_ASSIGN_LE) && GetSize(children) == 2 && children[1] &&
+			children[1]->type == AST_SVA && children[1]->str == "tagged") {
+		if (children[0]->type != AST_IDENTIFIER || !children[0]->children.empty())
+			children[1]->input_error("Tagged union expression `tagged %s' is only supported as the value assigned to a variable (or a member of one) of a tagged union type.\n",
+					tag_member_name(children[1].get()).c_str() + 1);
+		std::vector<std::unique_ptr<AstNode>> stmts;
+		construct_tagged(this, children[0]->str, children[1].get(), stmts);
+		children.swap(stmts);
+		type = AST_BLOCK;
+		str.clear();
+		fixup_hierarchy_flags(true);
+	}
+	if (is_pattern_node(this)) {
+		if (str == "tagged")
+			input_error("Tagged union expression or pattern `tagged %s' is only supported as the value of a procedural assignment to a tagged union variable, or as a pattern after `matches' (IEEE 1800-2017 11.9, 12.6).\n",
+					tag_member_name(this).c_str() + 1);
+		input_error("Pattern `%s' is only supported in a pattern after `matches' (IEEE 1800-2017 12.6).\n", str == "pwild" ? ".*" : ("." + pattern_var_name(this).substr(1)).c_str());
 	}
 
 	// An unpacked-array parameter whose value is `c ? '{...} : '{...}`: the
@@ -4978,6 +5416,18 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 	bool did_something = false;
 
 	// IEEE 1800-2009 11.4.6: x and z in the right operand are wildcards.
+	if (is_pattern_match(this)) {
+		// a match whose pattern variables have no scope to live in (the
+		// statement forms are lowered by lower_pattern_statement)
+		std::vector<PatternBind> binds;
+		auto cond = lower_match(this, binds);
+		if (!binds.empty())
+			input_error("Pattern variable `%s' is bound where it cannot be used: pattern variables are supported in a case-matches item, an if condition or a conditional expression condition (IEEE 1800-2017 12.6).\n", binds[0].name.c_str() + 1);
+		cond->cloneInto(*this);
+		fixup_hierarchy_flags();
+		recursion_counter--;
+		return true;
+	}
 	if (type == AST_SVA && (str == "weq" || str == "wne" || str == "meq") && children.size() >= 2) {
 		auto lhs = children[0]->clone();
 		auto rhs = children[1]->clone();

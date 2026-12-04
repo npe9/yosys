@@ -1167,6 +1167,16 @@ struct AST_INTERNAL::ProcessGenerator
 				set_src_attr(&action, child.get());
 				action.memid = memid;
 				action.address = child->children[0]->genWidthRTLIL(-1, true, &subst_rvalue_map.stdmap());
+				// 64-bit signed, as every port of a memory whose range
+				// reaches below 0 (a constant index `m[-1]' included)
+				if (current_module->memories[memid]->start_offset < 0) {
+					int idx_width = 0;
+					bool idx_signed = false;
+					child->children[0]->detectSignWidth(idx_width, idx_signed);
+					if (GetSize(action.address) + (idx_signed ? 0 : 1) > 64)
+						child->input_error("Index of memory `%s' is %d bits wide; with a range below 0 it must fit a 64-bit signed address.\n", memid.c_str(), GetSize(action.address));
+					action.address.extend_u0(64, idx_signed);
+				}
 				action.data = child->children[1]->genWidthRTLIL(current_module->memories[memid]->width, true, &subst_rvalue_map.stdmap());
 				action.enable = child->children[2]->genWidthRTLIL(-1, true, &subst_rvalue_map.stdmap());
 				RTLIL::Const orig_priority_mask = child->children[4]->bitsAsConst();
@@ -2718,6 +2728,19 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 			id2ast->meminfo(mem_width, mem_size, addr_bits);
 
 			RTLIL::SigSpec addr_sig = children[0]->genRTLIL();
+			// a range reaching below 0 (OFFSET < 0): the address is the
+			// index value in its own signedness, extended here to the
+			// 64 bits every port of such a memory has (simplify gives the
+			// write ports the same), so widening the ports to a common
+			// ABITS cannot zero-extend a negative index into a high address
+			if (current_module->memories[str]->start_offset < 0) {
+				int idx_width = 0;
+				bool idx_signed = false;
+				children[0]->detectSignWidth(idx_width, idx_signed);
+				if (GetSize(addr_sig) + (idx_signed ? 0 : 1) > 64)
+					input_error("Index of memory `%s' is %d bits wide; with a range below 0 it must fit a 64-bit signed address.\n", str.c_str(), GetSize(addr_sig));
+				addr_sig.extend_u0(64, idx_signed);
+			}
 
 			cell->setPort(ID::CLK, RTLIL::SigSpec(RTLIL::State::Sx, 1));
 			cell->setPort(ID::EN, RTLIL::SigSpec(RTLIL::State::Sx, 1));
@@ -2772,6 +2795,16 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 			cell->parameters[ID::WORDS] = RTLIL::Const(num_words);
 
 			SigSpec addr_sig = children[0]->genRTLIL();
+			// 64-bit signed, as the read and write ports of a memory whose
+			// range reaches below 0 (OFFSET < 0)
+			if (current_module->memories[str]->start_offset < 0) {
+				int idx_width = 0;
+				bool idx_signed = false;
+				children[0]->detectSignWidth(idx_width, idx_signed);
+				if (GetSize(addr_sig) + (idx_signed ? 0 : 1) > 64)
+					input_error("Index of memory `%s' is %d bits wide; with a range below 0 it must fit a 64-bit signed address.\n", str.c_str(), GetSize(addr_sig));
+				addr_sig.extend_u0(64, idx_signed);
+			}
 
 			cell->setPort(ID::ADDR, addr_sig);
 			cell->setPort(ID::DATA, children[1]->genWidthRTLIL(current_module->memories[str]->width * num_words, true));

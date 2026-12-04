@@ -1628,6 +1628,25 @@ static std::unique_ptr<AstNode> normalize_index(AstNode *expr, AstNode *decl_nod
 	auto new_expr = expr->clone();
 	auto loc = expr->location;
 
+	// a memory with an unpacked dimension reaching below 0: each unpacked
+	// index is taken at its own value (signed, self-determined), so the
+	// flattened sum is signed and an unsigned neighbour cannot zero-extend
+	// a negative index (`m[i][j[0]]' of `m [-2:1][0:1]', i == -1, read
+	// word 9 of 8)
+	bool neg_unpacked = false;
+	for (int d = 0; d < decl_node->unpacked_dimensions && d < GetSize(decl_node->dimensions); d++)
+		if (decl_node->dimensions[d].range_right < 0)
+			neg_unpacked = true;
+	if (neg_unpacked && dimension < decl_node->unpacked_dimensions) {
+		int idx_width = 0;
+		bool idx_signed = false;
+		expr->detectSignWidth(idx_width, idx_signed);
+		auto cat = std::make_unique<AstNode>(loc, AST_CONCAT, std::move(new_expr));
+		if (!idx_signed)	// a zero sign bit: AST_CONCAT holds its parts LSB first
+			cat->children.push_back(AstNode::mkconst_int(loc, 0, false, 1));
+		new_expr = std::make_unique<AstNode>(loc, AST_TO_SIGNED, std::move(cat));
+	}
+
 	int offset = decl_node->dimensions[dimension].range_right;
 	if (offset) {
 		new_expr = std::make_unique<AstNode>(loc, AST_SUB, std::move(new_expr), node_int(loc, offset));
@@ -4246,6 +4265,43 @@ static bool plain_function_result(const AstNode *fn, int &width, bool &is_signed
 	return true;
 }
 
+// The element indices mem2reg gives a memory (after meminfo has filled in
+// its ranges). Upstream numbers the registers 0..max(l,r), so `[3:1]' also
+// gets an element `[0]' and an address is the declared index itself. A
+// range that reaches below 0 lost every negative element that way (`[-3:0]'
+// became the one register `[0]', `[-5:-2]' none at all: the constant
+// accesses named `c[-3]' read and drove an undriven wire), so it is
+// numbered lo..hi instead. neg_index says so: the dynamic accesses then
+// compare a signed address wide enough for both the range and the index.
+static void mem2reg_index_range(AstNode *mem, int &lo, int &hi, bool &neg_index)
+{
+	int l = mem->children[1]->range_left, r = mem->children[1]->range_right;
+	hi = std::max(l, r);
+	neg_index = std::min(l, r) < 0;
+	lo = neg_index ? std::min(l, r) : 0;
+}
+
+// the width of a signed address that holds lo..hi and every value of an
+// index expression of idx_width bits (an unsigned one needs a sign bit)
+static int mem2reg_signed_addr_bits(int lo, int hi, int idx_width, bool idx_signed)
+{
+	int bits = 1;
+	while (bits < 32 && (lo < -(1 << (bits - 1)) || hi > (1 << (bits - 1)) - 1))
+		bits++;
+	return std::max(bits, idx_width + (idx_signed ? 0 : 1));
+}
+
+// an index expression in its own (self-determined, 11.6.1) width and
+// signedness, for assignment to a wider signed address
+static std::unique_ptr<AstNode> mem2reg_self_index(std::unique_ptr<AstNode> idx, bool idx_signed)
+{
+	auto loc = idx->location;
+	auto cat = std::make_unique<AstNode>(loc, AST_CONCAT, std::move(idx));
+	if (!idx_signed)
+		return cat;
+	return std::make_unique<AstNode>(loc, AST_TO_SIGNED, std::move(cat));
+}
+
 bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hint)
 {
 	{
@@ -5556,7 +5612,10 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 					std::swap(data_range_left, data_range_right);
 
 				auto loc = node->location;
-				for (int i = 0; i < mem_size; i++) {
+				int elem_lo, elem_hi;
+				bool neg_index;
+				mem2reg_index_range(node, elem_lo, elem_hi, neg_index);
+				for (int i = elem_lo; i <= elem_hi; i++) {
 					auto reg = std::make_unique<AstNode>(loc, AST_WIRE, std::make_unique<AstNode>(loc, AST_RANGE,
 							mkconst_int(loc, data_range_left, true), mkconst_int(loc, data_range_right, true)));
 					reg->str = stringf("%s[%d]", node->str, i);
@@ -11391,6 +11450,21 @@ skip_array_expand:;
 		bool addr_sign_hint = true;
 		children[0]->children[0]->children[0]->detectSignWidthWorker(addr_width_hint, addr_sign_hint);
 		addr_bits = std::max(addr_bits, addr_width_hint);
+		// a range reaching below 0 (OFFSET < 0): the address is the index
+		// value, so a signed index must not be zero-extended when the
+		// ports are widened to a common ABITS (`m[sa] <= d' with sa == -1
+		// wrote address 7 of `[-1:0]'): every port of such a memory has a
+		// 64-bit signed address (read and init ports alike) holding
+		// the index in its own width and signedness
+		bool neg_mem = std::min(children[0]->id2ast->children[1]->range_left, children[0]->id2ast->children[1]->range_right) < 0;
+		bool idx_signed = false;
+		if (neg_mem) {
+			int idx_width = 0;
+			children[0]->children[0]->children[0]->detectSignWidth(idx_width, idx_signed);
+			if (idx_width + (idx_signed ? 0 : 1) > 64)
+				input_error("Index of memory `%s' is %d bits wide; with a range below 0 it must fit a 64-bit signed address.\n", children[0]->str.c_str(), idx_width);
+			addr_bits = 64;
+		}
 
 		std::vector<RTLIL::State> x_bits_addr, x_bits_data, set_bits_en;
 		for (int i = 0; i < addr_bits; i++)
@@ -11408,6 +11482,7 @@ skip_array_expand:;
 			auto* wire_addr = wire_addr_owned.get();
 			wire_addr->str = id_addr;
 			wire_addr->was_checked = true;
+			wire_addr->is_signed = neg_mem;
 			current_ast_mod->children.push_back(std::move(wire_addr_owned));
 			current_scope[wire_addr->str] = wire_addr;
 			while (wire_addr->simplify(true, 1, -1, false)) { }
@@ -11417,7 +11492,10 @@ skip_array_expand:;
 			assign_addr->children[0]->was_checked = true;
 			defNode->children.push_back(std::move(assign_addr));
 
-			assign_addr = std::make_unique<AstNode>(location, AST_ASSIGN_EQ, std::make_unique<AstNode>(location, AST_IDENTIFIER), children[0]->children[0]->children[0]->clone());
+			auto addr_expr = children[0]->children[0]->children[0]->clone();
+			if (neg_mem)
+				addr_expr = mem2reg_self_index(std::move(addr_expr), idx_signed);
+			assign_addr = std::make_unique<AstNode>(location, AST_ASSIGN_EQ, std::make_unique<AstNode>(location, AST_IDENTIFIER), std::move(addr_expr));
 			assign_addr->children[0]->str = id_addr;
 			assign_addr->children[0]->was_checked = true;
 			newNode->children.push_back(std::move(assign_addr));
@@ -14255,10 +14333,20 @@ bool AstNode::mem2reg_as_needed_pass2(pool<AstNode*> &mem2reg_set, AstNode *mod,
 		int mem_width, mem_size, addr_bits;
 		bool mem_signed = children[0]->id2ast->is_signed;
 		children[0]->id2ast->meminfo(mem_width, mem_size, addr_bits);
+		int elem_lo, elem_hi;
+		bool neg_index, idx_signed = false;
+		mem2reg_index_range(children[0]->id2ast, elem_lo, elem_hi, neg_index);
+		int case_bits = addr_bits;
+		if (neg_index) {
+			int idx_width = 0;
+			children[0]->children[0]->children[0]->detectSignWidth(idx_width, idx_signed);
+			case_bits = mem2reg_signed_addr_bits(elem_lo, elem_hi, idx_width, idx_signed);
+		}
 
-		auto wire_addr = std::make_unique<AstNode>(location, AST_WIRE, std::make_unique<AstNode>(location, AST_RANGE, mkconst_int(location, addr_bits-1, true), mkconst_int(location, 0, true)));
+		auto wire_addr = std::make_unique<AstNode>(location, AST_WIRE, std::make_unique<AstNode>(location, AST_RANGE, mkconst_int(location, case_bits-1, true), mkconst_int(location, 0, true)));
 		wire_addr->str = id_addr;
 		wire_addr->is_reg = true;
+		wire_addr->is_signed = neg_index;
 		wire_addr->was_checked = true;
 		wire_addr->set_attribute(ID::nosync, AstNode::mkconst_int(location, 1, false));
 		while (wire_addr->simplify(true, 1, -1, false)) { }
@@ -14279,17 +14367,20 @@ bool AstNode::mem2reg_as_needed_pass2(pool<AstNode*> &mem2reg_set, AstNode *mod,
 			assign_idx++;
 		log_assert(assign_idx < block->children.size());
 
-		auto assign_addr = std::make_unique<AstNode>(location, AST_ASSIGN_EQ, std::make_unique<AstNode>(location, AST_IDENTIFIER), children[0]->children[0]->children[0]->clone());
+		auto addr_expr = children[0]->children[0]->children[0]->clone();
+		if (neg_index)
+			addr_expr = mem2reg_self_index(std::move(addr_expr), idx_signed);
+		auto assign_addr = std::make_unique<AstNode>(location, AST_ASSIGN_EQ, std::make_unique<AstNode>(location, AST_IDENTIFIER), std::move(addr_expr));
 		assign_addr->children[0]->str = id_addr;
 		assign_addr->children[0]->was_checked = true;
 		block->children.insert(block->children.begin()+assign_idx+1, std::move(assign_addr));
 
 		auto case_node = std::make_unique<AstNode>(location, AST_CASE, std::make_unique<AstNode>(location, AST_IDENTIFIER));
 		case_node->children[0]->str = id_addr;
-		for (int i = 0; i < mem_size; i++) {
+		for (int i = elem_lo; i <= elem_hi; i++) {
 			if (children[0]->children[0]->children[0]->type == AST_CONSTANT && int(children[0]->children[0]->children[0]->integer) != i)
 				continue;
-			auto cond_node = std::make_unique<AstNode>(location, AST_COND, AstNode::mkconst_int(location, i, false, addr_bits), std::make_unique<AstNode>(location, AST_BLOCK));
+			auto cond_node = std::make_unique<AstNode>(location, AST_COND, AstNode::mkconst_int(location, i, neg_index, case_bits), std::make_unique<AstNode>(location, AST_BLOCK));
 			auto assign_reg = std::make_unique<AstNode>(location, type, std::make_unique<AstNode>(location, AST_IDENTIFIER), std::make_unique<AstNode>(location, AST_IDENTIFIER));
 			if (children[0]->children.size() == 2)
 				assign_reg->children[0]->children.push_back(children[0]->children[1]->clone());
@@ -14379,9 +14470,17 @@ bool AstNode::mem2reg_as_needed_pass2(pool<AstNode*> &mem2reg_set, AstNode *mod,
 			// out of range takes the default (0) instead of aliasing the
 			// element its low bits name
 			int case_bits = addr_bits;
-			if (id2ast->get_bool_attribute(ID(sv_2state))) {
+			int elem_lo, elem_hi;
+			bool neg_index, idx_signed = false;
+			mem2reg_index_range(id2ast, elem_lo, elem_hi, neg_index);
+			if (neg_index) {
+				// a negative range: a signed address that holds the range
+				// and every index value, so none aliases an element
 				int idx_width = 0;
-				bool idx_signed = false;
+				children[0]->children[0]->detectSignWidth(idx_width, idx_signed);
+				case_bits = mem2reg_signed_addr_bits(elem_lo, elem_hi, idx_width, idx_signed);
+			} else if (id2ast->get_bool_attribute(ID(sv_2state))) {
+				int idx_width = 0;
 				children[0]->children[0]->detectSignWidth(idx_width, idx_signed);
 				case_bits = std::max(addr_bits, idx_width + 1);
 			}
@@ -14389,6 +14488,7 @@ bool AstNode::mem2reg_as_needed_pass2(pool<AstNode*> &mem2reg_set, AstNode *mod,
 			auto wire_addr = std::make_unique<AstNode>(location, AST_WIRE, std::make_unique<AstNode>(location, AST_RANGE, mkconst_int(location, case_bits-1, true), mkconst_int(location, 0, true)));
 			wire_addr->str = id_addr;
 			wire_addr->is_reg = true;
+			wire_addr->is_signed = neg_index;
 			wire_addr->was_checked = true;
 			if (block)
 				wire_addr->set_attribute(ID::nosync, AstNode::mkconst_int(location, 1, false));
@@ -14405,17 +14505,20 @@ bool AstNode::mem2reg_as_needed_pass2(pool<AstNode*> &mem2reg_set, AstNode *mod,
 			while (wire_data->simplify(true, 1, -1, false)) { }
 			mod->children.push_back(std::move(wire_data));
 
-			auto assign_addr = std::make_unique<AstNode>(location, block ? AST_ASSIGN_EQ : AST_ASSIGN, std::make_unique<AstNode>(location, AST_IDENTIFIER), children[0]->children[0]->clone());
+			auto addr_expr = children[0]->children[0]->clone();
+			if (neg_index)
+				addr_expr = mem2reg_self_index(std::move(addr_expr), idx_signed);
+			auto assign_addr = std::make_unique<AstNode>(location, block ? AST_ASSIGN_EQ : AST_ASSIGN, std::make_unique<AstNode>(location, AST_IDENTIFIER), std::move(addr_expr));
 			assign_addr->children[0]->str = id_addr;
 			assign_addr->children[0]->was_checked = true;
 
 			auto case_node = std::make_unique<AstNode>(location, AST_CASE, std::make_unique<AstNode>(location, AST_IDENTIFIER));
 			case_node->children[0]->str = id_addr;
 
-			for (int i = 0; i < mem_size; i++) {
+			for (int i = elem_lo; i <= elem_hi; i++) {
 				if (children[0]->children[0]->type == AST_CONSTANT && int(children[0]->children[0]->integer) != i)
 					continue;
-				auto cond_node = std::make_unique<AstNode>(location, AST_COND, AstNode::mkconst_int(location, i, false, case_bits), std::make_unique<AstNode>(location, AST_BLOCK));
+				auto cond_node = std::make_unique<AstNode>(location, AST_COND, AstNode::mkconst_int(location, i, neg_index, case_bits), std::make_unique<AstNode>(location, AST_BLOCK));
 				auto assign_reg = std::make_unique<AstNode>(location, AST_ASSIGN_EQ, std::make_unique<AstNode>(location, AST_IDENTIFIER), std::make_unique<AstNode>(location, AST_IDENTIFIER));
 				assign_reg->children[0]->str = id_data;
 				assign_reg->children[0]->was_checked = true;

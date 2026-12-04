@@ -1,0 +1,28 @@
+# A memory over a range below 0 (`[-3:2]', and all-negative `[5:2]'
+# descending `[-2:-5]') against a 0-based reference: bounded equivalence
+# from an all-zero state, out-of-range reads (x in the reference) ignored.
+# Before the fix mem2reg lost every negative element (an error or an
+# undriven wire) and $mem zero-extended a signed index (`m[-1]' wrote 7).
+
+# mem2reg: the negative elements are registers of their own
+read_verilog -sv -mem2reg mem_negative_index.sv
+select -assert-count 1 dut_a/m[-3]
+select -assert-count 1 dut_a/c[-1]
+select -assert-count 1 dut_b/m[-5]
+select -assert-none dut_b/m[0]
+proc; opt_clean; memory; opt_clean
+miter -equiv -flatten -make_assert -ignore_gold_x ref_a dut_a mt_a
+miter -equiv -flatten -make_assert -ignore_gold_x ref_b dut_b mt_b
+sat -verify -prove-asserts -set-init-zero -seq 8 -enable_undef -set-def-inputs mt_a
+sat -verify -prove-asserts -set-init-zero -seq 8 -enable_undef -set-def-inputs mt_b
+design -reset
+
+# $mem: OFFSET < 0, 64-bit signed addresses on every port
+read_verilog -sv -nomem2reg mem_negative_index.sv
+proc; opt_clean; memory -nomap
+select -assert-count 1 dut_a/t:$mem_v2 r:ABITS=64 %i
+memory_map; opt_clean
+miter -equiv -flatten -make_assert -ignore_gold_x ref_a dut_a mt_a
+miter -equiv -flatten -make_assert -ignore_gold_x ref_b dut_b mt_b
+sat -verify -prove-asserts -set-init-zero -seq 8 -enable_undef -set-def-inputs mt_a
+sat -verify -prove-asserts -set-init-zero -seq 8 -enable_undef -set-def-inputs mt_b

@@ -1,0 +1,48 @@
+# The name of a `ifdef/`ifndef/`elsif inside a macro body may be built by
+# token pasting with a macro argument, `ifdef STOP_``a1 (IEEE 1800-2017
+# 22.5.1; ivtest br_gh105b).  The name used to be read as the single token
+# before the ``, so every such test took the wrong branch.
+read_verilog -sv <<EOT
+`define STOP_HERE
+`define MODE_FAST
+`define SEL(a1=HERE, a2=HERE, r) \
+  `ifdef STOP_``a1 \
+    assign r = 2'd1; \
+  `elsif STOP_``a2 \
+    assign r = 2'd2; \
+  `else \
+    assign r = 2'd3; \
+  `endif
+`define NDEF(m, r) \
+  `ifndef MODE_``m \
+    assign r = 1'b1; \
+  `else \
+    assign r = 1'b0; \
+  `endif
+`define SUF(m, r) \
+  `ifdef m``_HERE \
+    assign r = 1'b1; \
+  `else \
+    assign r = 1'b0; \
+  `endif
+`define MULTI(x, y, r) \
+  `ifdef x``_``y \
+    assign r = 1'b1; \
+  `else \
+    assign r = 1'b0; \
+  `endif
+module top(output logic [1:0] s0, s1, s2, output logic n0, n1, f0, f1, m0, m1);
+  `SEL(, , s0)
+  `SEL(NO, , s1)
+  `SEL(NO, NO, s2)
+  `NDEF(FAST, n0)
+  `NDEF(SLOW, n1)
+  `SUF(STOP, f1)
+  `SUF(GO, f0)
+  `MULTI(MODE, FAST, m1)
+  `MULTI(MODE, SLOW, m0)
+endmodule
+EOT
+hierarchy -top top
+proc
+sat -verify -prove s0 2'd1 -prove s1 2'd2 -prove s2 2'd3 -prove n0 0 -prove n1 1 -prove f0 0 -prove f1 1 -prove m0 0 -prove m1 1

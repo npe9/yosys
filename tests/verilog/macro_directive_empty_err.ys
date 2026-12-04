@@ -1,0 +1,18 @@
+# A `ifdef whose name is an empty macro argument (`IS(, r)) has no name
+# (IEEE 1800-2017 22.6): a clean error. It used to test the empty name and
+# quietly take the `else branch. In a skipped region the name is not checked.
+logger -expect error "Missing macro name after `ifdef" 1
+read_verilog -sv <<EOT
+`define IS(name,r) \
+  `ifdef name \
+    assign r = 1; \
+  `else \
+    assign r = 0; \
+  `endif
+`ifdef NEVER_DEFINED
+`IS(, r)
+`endif
+module t(output r);
+  `IS(, r)
+endmodule
+EOT

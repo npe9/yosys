@@ -538,6 +538,38 @@ static std::string directive_name(const define_map_t &defines, std::string name)
 	return name;
 }
 
+// The name of a `ifdef/`ifndef/`elsif.  Inside a macro body it may be built
+// by token pasting, `ifdef STOP_``a1 (IEEE 1800-2017 22.5.1): glue each
+// ``-joined piece on, resolving argument placeholders piece by piece.
+// Both errors only where the name decides a branch (live): in a skipped
+// region or after a taken branch, the name is read and dropped as before.
+static std::string read_directive_name(const define_map_t &defines, const std::string &directive, bool live)
+{
+	std::string name = directive_name(defines, next_token(true));
+	for (;;) {
+		std::string spaces = skip_spaces();
+		std::string tok = next_token();
+		if (tok != "``") {
+			insert_input(tok);
+			insert_input(spaces);
+			break;
+		}
+		skip_spaces();
+		std::string piece = next_token();
+		if (piece.empty() || piece == "\n" || all_white(piece)) {
+			if (piece == "\n")
+				insert_input(piece);
+			if (!live)
+				break;
+			log_error("Token paste `` at the end of the %s name `%s'.\n", directive.c_str(), name.c_str());
+		}
+		name += directive_name(defines, piece);
+	}
+	if (live && name.empty())
+		log_error("Missing macro name after %s.\n", directive.c_str());
+	return name;
+}
+
 static void restore_macro_arg(define_map_t &defines, macro_arg_stack_t &macro_arg_stack)
 {
 	log_assert(!macro_arg_stack.empty());
@@ -939,7 +971,7 @@ frontend_verilog_preproc(std::istream                 &f,
 
 		if (tok == "`elsif") {
 			skip_spaces();
-			std::string name = directive_name(defines, next_token(true));
+			std::string name = read_directive_name(defines, tok, ifdef_fail_level == 1 && !ifdef_already_satisfied);
 			if (ifdef_fail_level == 0) {
 				if (ifdef_pass_level == 0)
 					log_error("Found %s outside of macro conditional branch!\n", tok);
@@ -956,7 +988,7 @@ frontend_verilog_preproc(std::istream                 &f,
 
 		if (tok == "`ifdef") {
 			skip_spaces();
-			std::string name = directive_name(defines, next_token(true));
+			std::string name = read_directive_name(defines, tok, ifdef_fail_level == 0);
 			if (ifdef_fail_level > 0 || !defines.find(name)) {
 				ifdef_fail_level++;
 			} else {
@@ -970,7 +1002,7 @@ frontend_verilog_preproc(std::istream                 &f,
 
 		if (tok == "`ifndef") {
 			skip_spaces();
-			std::string name = directive_name(defines, next_token(true));
+			std::string name = read_directive_name(defines, tok, ifdef_fail_level == 0);
 			if (ifdef_fail_level > 0 || defines.find(name)) {
 				ifdef_fail_level++;
 			} else {

@@ -1,0 +1,10 @@
+# A `` with nothing after it on the line ends a directive name: a clean
+# error, not a test of the truncated name.
+logger -expect error "Token paste `` at the end of the `ifdef name `STOP_'" 1
+read_verilog -sv <<EOT
+`ifdef STOP_``
+module top(output r);
+  assign r = 1;
+endmodule
+`endif
+EOT

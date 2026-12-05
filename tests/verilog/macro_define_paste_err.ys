@@ -1,0 +1,9 @@
+# A `` with nothing after it ends a `define name: a clean error, not a macro
+# with the truncated name.
+logger -expect error "Token paste `` at the end of the `define name `A'" 1
+read_verilog -sv <<EOT
+`define A``
+module top(output r);
+  assign r = 1;
+endmodule
+EOT

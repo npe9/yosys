@@ -1,0 +1,9 @@
+# `undef of an empty macro argument is a clean error, not a no-op.
+logger -expect error "Missing macro name after `undef." 1
+read_verilog -sv <<EOT
+`define U(a) `undef a
+`U()
+module top(output r);
+  assign r = 1;
+endmodule
+EOT

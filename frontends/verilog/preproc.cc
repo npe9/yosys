@@ -538,23 +538,28 @@ static std::string directive_name(const define_map_t &defines, std::string name)
 	return name;
 }
 
-// The name of a `ifdef/`ifndef/`elsif.  Inside a macro body it may be built
-// by token pasting, `ifdef STOP_``a1 (IEEE 1800-2017 22.5.1): glue each
-// ``-joined piece on, resolving argument placeholders piece by piece.
+// The name of a `ifdef/`ifndef/`elsif/`define/`undef.  Inside a macro body
+// it may be built by token pasting, `ifdef STOP_``a1 or `define F_``a1 1
+// (IEEE 1800-2017 22.5.1): glue each ``-joined piece on, resolving argument
+// placeholders piece by piece.
 // Both errors only where the name decides a branch (live): in a skipped
 // region or after a taken branch, the name is read and dropped as before.
-static std::string read_directive_name(const define_map_t &defines, const std::string &directive, bool live)
+// `define passes spaced = false: there white space ends the name and starts
+// the macro text, so only a `` right after the name (and a piece right
+// after the ``) pastes; `define A ``b keeps ``b as the text.
+static std::string read_directive_name(const define_map_t &defines, const std::string &directive, bool live, bool spaced = true)
 {
 	std::string name = directive_name(defines, next_token(true));
 	for (;;) {
-		std::string spaces = skip_spaces();
+		std::string spaces = spaced ? skip_spaces() : std::string();
 		std::string tok = next_token();
 		if (tok != "``") {
 			insert_input(tok);
 			insert_input(spaces);
 			break;
 		}
-		skip_spaces();
+		if (spaced)
+			skip_spaces();
 		std::string piece = next_token();
 		if (piece.empty() || piece == "\n" || all_white(piece)) {
 			if (piece == "\n")
@@ -781,7 +786,7 @@ read_define(const std::string &filename,
 	arg_map_t args;
 
 	skip_spaces();
-	name = directive_name(defines_map, next_token(true));
+	name = read_directive_name(defines_map, "`define", true, false);
 
 	bool here_doc_mode = false;
 	int newline_count = 0;
@@ -1104,7 +1109,7 @@ frontend_verilog_preproc(std::istream                 &f,
 		if (tok == "`undef") {
 			std::string name;
 			skip_spaces();
-			name = directive_name(defines, next_token(true));
+			name = read_directive_name(defines, tok, true);
 			// printf("undef: >>%s<<\n", name.c_str());
 			defines.erase(name);
 			global_defines_cache.erase(name);

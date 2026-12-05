@@ -1,0 +1,63 @@
+# The name of a `define/`undef inside a macro body may be built by token
+# pasting with a macro argument, `define FLAG_``m 1 (IEEE 1800-2017 22.5.1).
+# The name used to be read as the single token before the ``, so the macro
+# defined or removed was FLAG_, and the rest went into the macro text.
+read_verilog -sv <<EOT
+`define DEF(m) `define FLAG_``m 1
+`define UND(m) `undef FLAG_``m
+`define MKF(m) `define F_``m(x) ((x)+m)
+`define SUF(m) `define m``_ON
+`define MULTI(x, y) `define x``_``y 1
+`DEF(A)
+`DEF(B)
+`UND(B)
+`DEF( C )
+`MKF(2)
+`SUF(GO)
+`MULTI(P, Q)
+`define G (y)
+// a skipped region reads no `define/`undef name: no errors there
+`ifdef FLAG_B
+`define
+`define A``
+`UND()
+`elsif FLAG_A
+`else
+`define
+`define A``
+`UND()
+`endif
+module top(input [3:0] y, output logic a, b, c, g, m, output logic [3:0] f, h);
+`ifdef FLAG_A
+  assign a = 1;
+`else
+  assign a = 0;
+`endif
+`ifdef FLAG_B
+  assign b = 1;
+`else
+  assign b = 0;
+`endif
+`ifdef FLAG_C
+  assign c = 1;
+`else
+  assign c = 0;
+`endif
+`ifdef GO_ON
+  assign g = 1;
+`else
+  assign g = 0;
+`endif
+`ifdef P_Q
+  assign m = 1;
+`else
+  assign m = 0;
+`endif
+  assign f = `F_2(3);
+  // white space after the name starts the text: G is object-like
+  assign h = `G;
+endmodule
+EOT
+hierarchy -top top
+proc
+sat -verify -prove a 1 -prove b 0 -prove c 1 -prove g 1 -prove m 1 -prove f 5 -prove-asserts -set y 4'd9 -prove h 4'd9

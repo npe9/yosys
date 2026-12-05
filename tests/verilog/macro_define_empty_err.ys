@@ -1,0 +1,10 @@
+# A `define with no name used to take the next line as the text of a macro
+# named `' (dropping it); a `undef of an empty macro argument removed
+# nothing.  Both are clean errors now.
+logger -expect error "Missing macro name after `define." 1
+read_verilog -sv <<EOT
+`define
+module top(output r);
+  assign r = 1;
+endmodule
+EOT

@@ -1,0 +1,19 @@
+# IEEE 1800-2017 12.7.3: a foreach loop variable is an int, so a bit- or
+# part-select of it is a select of that int (ivtest br_gh231 `i[0]').  It
+# used to be left unsubstituted and read an undriven wire.  Bits outside
+# [31:0] read x (11.5.1).
+read_verilog -sv <<EOT
+module top(input logic [3:0] k, output logic [4:0] r, output logic [7:0] p, output logic [3:0] q, output logic x);
+  always_comb begin
+    foreach (r[i]) r[i] = i[0];
+    foreach (p[j]) p[j] = ^j[2:1];
+    for (int m = 0; m < 4; m++) q[m] = 1'b0;
+    foreach (q[n]) q[n] = n[n];
+    x = 1'b0;
+    foreach (r[i]) x = x | (i[40] === 1'bx);
+  end
+endmodule
+EOT
+proc
+opt
+sat -prove r 5'b01010 -prove p 8'b00111100 -prove q 4'b0000 -prove x 1 -verify

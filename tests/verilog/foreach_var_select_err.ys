@@ -1,0 +1,8 @@
+# A select of a foreach loop variable with a non-constant index: a clean
+# error, not an undriven wire.
+logger -expect error "Select of loop variable `\\i' with a non-constant index is not supported" 1
+read_verilog -sv <<EOT
+module top(input logic [3:0] k, output logic [4:0] r);
+  always_comb foreach (r[i]) r[i] = i[k];
+endmodule
+EOT

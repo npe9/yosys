@@ -989,6 +989,52 @@
 	// block resolves only the kinds it declares itself and leaves the rest
 	// tagged for the enclosing scope (do_clk / do_dis); a module, program
 	// or interface resolves both.
+	// IEEE 1800-2017 6.20.5: a parameter or localparam shall not be
+	// assigned an expression that includes a specparam, and a specparam
+	// is not part of the range of a declaration (sv-tests specparam_inv).
+	// Specparams are kept as localparams tagged sv_specparam, so without
+	// this check such a use elaborated silently.
+	static void check_specparam_uses(AstNode *mod)
+	{
+		pool<std::string> specparams;
+		for (auto &ch : mod->children)
+			if (ch && ch->type == AST_LOCALPARAM && ch->get_bool_attribute(ID(sv_specparam)))
+				specparams.insert(ch->str);
+		if (specparams.empty())
+			return;
+		std::function<void(AstNode *, AstNode *)> find = [&](AstNode *n, AstNode *decl) {
+			if (!n)
+				return;
+			if (n->type == AST_IDENTIFIER && specparams.count(n->str)) {
+				if (decl->type == AST_PARAMETER || decl->type == AST_LOCALPARAM)
+					n->input_error("Specparam `%s' is used in the value or range of parameter `%s'; a parameter or localparam shall not depend on a specparam (IEEE 1800-2017 6.20.5).\n",
+							n->str.c_str() + 1, decl->str.c_str() + 1);
+				n->input_error("Specparam `%s' is used in the range of the declaration of `%s' (IEEE 1800-2017 6.20.5).\n",
+						n->str.c_str() + 1, decl->str.c_str() + 1);
+			}
+			for (auto &ch : n->children)
+				find(ch.get(), decl);
+		};
+		std::function<void(AstNode *)> walk = [&](AstNode *n) {
+			if (!n)
+				return;
+			if ((n->type == AST_PARAMETER || n->type == AST_LOCALPARAM) && !n->get_bool_attribute(ID(sv_specparam))) {
+				for (auto &ch : n->children)
+					find(ch.get(), n);
+				return;
+			}
+			if (n->type == AST_WIRE || n->type == AST_MEMORY) {
+				for (auto &ch : n->children)
+					if (ch && (ch->type == AST_RANGE || ch->type == AST_MULTIRANGE))
+						find(ch.get(), n);
+				return;
+			}
+			for (auto &ch : n->children)
+				walk(ch.get());
+		};
+		walk(mod);
+	}
+
 	static void sva_retrofit_defaults(AstNode *n, ParseState *extra, bool do_clk = true, bool do_dis = true)
 	{
 		for (auto &ch : n->children) {
@@ -1450,7 +1496,7 @@
 
 %type <string_t> module_name_id
 %type <ast_t> range range_or_multirange non_opt_range non_opt_multirange param_unpacked param_packed wire_name_dims timing_event timing_events param_packed_multi
-%type <ast_t> wire_type expr basic_expr concat_list assignment_pattern_list member_pattern_list rvalue lvalue lvalue_concat_list non_io_wire_type io_wire_type alias_lvalues match_filter type_operand opt_type_cast
+%type <ast_t> ignspec_expr wire_type expr basic_expr concat_list assignment_pattern_list member_pattern_list rvalue lvalue lvalue_concat_list non_io_wire_type io_wire_type alias_lvalues match_filter type_operand opt_type_cast
 %type <string_t> sva_seq_method opt_label opt_sva_label tok_prim_wrapper hierarchical_id hierarchical_type_id integral_number
 %type <string_t> bind_instance_list
 %type <string_t> type_name bind_name static_method_name scoped_type_name foreach_dotted_opt class_name rs_ident
@@ -1693,6 +1739,7 @@ module:
 					extra->port_stubs.begin()->first.c_str());
 		SET_AST_NODE_LOC(extra->ast_stack.back(), @2, @$);
 		sva_retrofit_defaults(extra->ast_stack.back(), extra);
+		check_specparam_uses(extra->ast_stack.back());
 		extra->ast_stack.pop_back();
 		log_assert(extra->ast_stack.size() == 1);
 		checkLabelsMatch(@12, "Module name", $4.get(), $12.get());
@@ -3586,7 +3633,8 @@ specify_item:
 
 		cell->children.push_back(std::make_unique<AstNode>(@8, AST_ARGUMENT, std::move(dst_expr)));
 		cell->children.back()->str = "\\DST";
-	};
+	} |
+	specparam_declaration;
 
 specify_opt_triple:
 	TOK_COMMA specify_triple {
@@ -3707,21 +3755,48 @@ ignored_specify_item:
 	| system_timing_declaration
 	;
 
+// A specparam (IEEE 1800-2017 6.20.5) is a module-scope constant, in a
+// specify block or the module body: it is kept as a localparam (it cannot
+// be overridden in the language; only SDF annotation changes it).  It used
+// to be parsed and dropped, so a read of it read an undriven wire
+// (ivtest pr3309391).  A min:typ:max value takes typ (as simulators do by
+// default).
 specparam_declaration:
-	TOK_SPECPARAM list_of_specparam_assignments TOK_SEMICOL |
-	TOK_SPECPARAM specparam_range list_of_specparam_assignments TOK_SEMICOL ;
+	TOK_SPECPARAM {
+		// Table 6-11: declared in a module body or a specify block, not
+		// in a generate block (ivtest generate_specparam)
+		if (extra->ast_stack.back()->type != AST_MODULE)
+			err_at_loc(@1, "A specparam is declared only in a module body or a specify block (IEEE 1800-2017 6.20.5).");
+		extra->astbuf1 = std::make_unique<AstNode>(@$, AST_LOCALPARAM);
+		extra->astbuf1->children.push_back(AstNode::mkconst_int(@$, 0, true));
+		extra->astbuf1->set_attribute(ID(sv_specparam), AstNode::mkconst_int(@1, 1, false));
+	} specparam_range list_of_specparam_assignments TOK_SEMICOL {
+		(void)extra->astbuf1.reset();
+	};
 
 // IEEE 1364-2005 calls this sinmply 'range' but the current 'range' rule allows empty match
 // and the 'non_opt_range' rule allows index ranges not allowed by 1364-2005
 // exxxxtending this for SV specparam would change this anyhow
 specparam_range:
-	TOK_LBRA ignspec_constant_expression TOK_COL ignspec_constant_expression TOK_RBRA ;
+	%empty |
+	TOK_LBRA expr TOK_COL expr TOK_RBRA {
+		auto range = std::make_unique<AstNode>(@$, AST_RANGE);
+		range->children.push_back(std::move($2));
+		range->children.push_back(std::move($4));
+		extra->astbuf1->children.push_back(std::move(range));
+	};
 
 list_of_specparam_assignments:
 	specparam_assignment | list_of_specparam_assignments TOK_COMMA specparam_assignment;
 
 specparam_assignment:
-	ignspec_id TOK_EQ ignspec_expr ;
+	TOK_ID TOK_EQ ignspec_expr {
+		auto node = extra->astbuf1->clone();
+		node->str = *$1;
+		node->children[0] = std::move($3);
+		SET_AST_NODE_LOC(node.get(), @1, @1);
+		extra->ast_stack.back()->children.push_back(std::move(node));
+	};
 
 path_declaration :
 	simple_path_declaration TOK_SEMICOL
@@ -3840,16 +3915,10 @@ system_timing_args :
 	system_timing_args TOK_IGNORED_SPECIFY_AND system_timing_arg |
 	system_timing_args TOK_COMMA system_timing_arg ;
 
-// for the time being this is OK, but we may write our own expr here.
-// as I'm not sure it is legal to use a full expr here (probably not)
-// On the other hand, other rules requiring constant expressions also use 'expr'
-// (such as param assignment), so we may leave this as-is, perhaps adding runtime checks for constant-ness
-ignspec_constant_expression:
-	expr {  };
-
 ignspec_expr:
-	expr {  } |
+	expr { $$ = std::move($1); } |
 	expr TOK_COL expr TOK_COL expr {
+		$$ = std::move($3);
 	};
 
 ignspec_id:

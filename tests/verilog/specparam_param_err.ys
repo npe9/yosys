@@ -1,0 +1,8 @@
+# IEEE 1800-2017 6.20.5: a parameter shall not be assigned an expression that includes a specparam (sv-tests specparam_inv).
+logger -expect error "Specparam `delay' is used in the value or range of parameter `p'" 1
+read_verilog -sv <<EOT
+module top();
+	specparam delay = 50;
+	parameter p = delay + 2;
+endmodule
+EOT

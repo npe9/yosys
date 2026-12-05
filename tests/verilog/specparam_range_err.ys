@@ -1,0 +1,8 @@
+# IEEE 1800-2017 6.20.5: a specparam is not part of the range of a declaration.
+logger -expect error "Specparam `w' is used in the range of the declaration of `x'" 1
+read_verilog -sv <<EOT
+module top();
+	specparam w = 3;
+	wire [w:0] x;
+endmodule
+EOT

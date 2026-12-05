@@ -2654,7 +2654,13 @@ static bool disable_names_match(const std::string &block, const std::string &tar
 	return target == local;
 }
 
-static void subst_known_reads(AstNode *node, const dict<std::string, int> &known, bool lvalue)
+// int_selects: the known names are 32-bit signed int variables (foreach
+// loop variables, IEEE 1800-2017 12.7.3), so a bit- or part-select of one
+// (`i[0]', ivtest br_gh231) is folded too: bits outside [31:0] read x
+// (11.5.1), the result is unsigned.  A select whose index is not a
+// constant is an error.  Other callers' known values are not ints of a
+// known width, so a select of one stays as is.
+static void subst_known_reads(AstNode *node, const dict<std::string, int> &known, bool lvalue, bool int_selects = false)
 {
 	if (!node)
 		return;
@@ -2662,9 +2668,32 @@ static void subst_known_reads(AstNode *node, const dict<std::string, int> &known
 		AstNode::mkconst_int(node->location, known.at(node->str), true)->cloneInto(*node);
 		return;
 	}
+	if (!lvalue && int_selects && node->type == AST_IDENTIFIER && !node->children.empty() && known.count(node->str)) {
+		AstNode *range = node->children[0].get();
+		if (node->children.size() != 1 || range->type != AST_RANGE || range->children.empty() || range->children.size() > 2)
+			node->input_error("Unsupported select of loop variable `%s' (an int has one dimension).\n", node->str.c_str());
+		int bounds[2];
+		for (size_t k = 0; k < range->children.size(); k++) {
+			auto bound = range->children[k]->clone();
+			subst_known_reads(bound.get(), known, false, true);
+			while (bound->simplify(true, 1, -1, false)) { }
+			if (bound->type != AST_CONSTANT || !bound->bits_only_01())
+				node->input_error("Select of loop variable `%s' with a non-constant index is not supported.\n", node->str.c_str());
+			bounds[k] = bound->asInt(true);
+		}
+		int hi = bounds[0], lo = range->children.size() == 2 ? bounds[1] : bounds[0];
+		if (hi < lo)
+			node->input_error("Reversed part-select [%d:%d] of loop variable `%s' (an int is [31:0]).\n", hi, lo, node->str.c_str());
+		RTLIL::Const value(known.at(node->str), 32);
+		std::vector<RTLIL::State> bits;
+		for (int b = lo; b <= hi; b++)
+			bits.push_back(b >= 0 && b < 32 ? value[b] : RTLIL::State::Sx);
+		AstNode::mkconst_bits(node->location, bits, false)->cloneInto(*node);
+		return;
+	}
 	for (size_t i = 0; i < node->children.size(); i++) {
 		bool child_lv = (node->type == AST_ASSIGN || node->type == AST_ASSIGN_EQ || node->type == AST_ASSIGN_LE) && i == 0;
-		subst_known_reads(node->children[i].get(), known, child_lv);
+		subst_known_reads(node->children[i].get(), known, child_lv, int_selects);
 	}
 }
 
@@ -5497,7 +5526,7 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 					for (auto &s : slots)
 						known[children[s.child]->str] = s.cur;
 					auto body = children.back()->clone();
-					subst_known_reads(body.get(), known, false);
+					subst_known_reads(body.get(), known, false, true);
 					block->children.push_back(std::move(body));
 					if (done())
 						break;

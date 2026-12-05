@@ -1,0 +1,35 @@
+# IEEE 1800-2017 6.20.5: a specparam is a module-scope constant, in a specify
+# block or the module body (ivtest pr3309391).  It used to be parsed and
+# dropped, so a read of it read an undriven wire.  min:typ:max takes typ; a
+# ranged specparam has its range.  Both the ignored and the -specify parser.
+read_verilog -sv <<EOT
+module top(output logic o1, output logic o2, output logic [7:0] o3);
+  specify
+    specparam Tdelay = 1.0, Tint = 3:5:7;
+    specparam [7:0] Tr = 300;
+  endspecify
+  specparam Tmod = Tint + 1;
+  assign o1 = (Tdelay == 1.0);
+  assign o2 = (Tmod == 6);
+  assign o3 = Tr;
+endmodule
+EOT
+proc
+opt
+sat -prove o1 1 -prove o2 1 -prove o3 8'd44 -verify
+design -reset
+read_verilog -specify -sv <<EOT
+module top(output logic o1, output logic o2, output logic [7:0] o3);
+  specify
+    specparam Tdelay = 1.0, Tint = 3:5:7;
+    specparam [7:0] Tr = 300;
+  endspecify
+  specparam Tmod = Tint + 1;
+  assign o1 = (Tdelay == 1.0);
+  assign o2 = (Tmod == 6);
+  assign o3 = Tr;
+endmodule
+EOT
+proc
+opt
+sat -prove o1 1 -prove o2 1 -prove o3 8'd44 -verify

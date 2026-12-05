@@ -1,0 +1,9 @@
+# IEEE 1800-2017 6.20.5: Table 6-11, a specparam is declared in a module or specify block, not a generate block (ivtest generate_specparam).
+logger -expect error "A specparam is declared only in a module body or a specify block" 1
+read_verilog -sv <<EOT
+module test #(parameter A = 1);
+generate if (A) begin
+ specparam x = 10;
+end endgenerate
+endmodule
+EOT

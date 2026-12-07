@@ -4447,6 +4447,8 @@ struct PatternBind {
 	bool is_signed;
 };
 
+static std::unique_ptr<AstNode> const_pattern_cmp(AstNode *pat, std::unique_ptr<AstNode> lhs, RTLIL::Const k, int kind);
+
 // Lower pattern `pat' matched against the bits of type node `tnode' in
 // `base' (IEEE 1800-2017 12.6): returns the 1-bit match condition and
 // appends the pattern variables to `binds'. `kind' is 0 (case, if,
@@ -4519,7 +4521,17 @@ static std::unique_ptr<AstNode> lower_pattern(AstNode *pat, const std::string &b
 	if (c->type != AST_CONSTANT)
 		pat->input_error("A constant pattern must be a constant expression (IEEE 1800-2017 12.6).\n");
 	int w = hi - lo + 1;
-	RTLIL::Const k = c->bitsAsConst(w, c->is_signed);
+	return const_pattern_cmp(pat, tagged_sel(loc, base, hi, lo), c->bitsAsConst(w, c->is_signed), kind);
+}
+
+// A constant expression pattern `k' (already at the width of the matched
+// value) compared with `lhs' (IEEE 1800-2017 12.6, 12.6.1): equal, where
+// casez (kind 'z') ignores z and ? bits and casex (kind 'x') ignores x, z
+// and ? bits; case, if and ?: (kind 0) compare every bit.
+static std::unique_ptr<AstNode> const_pattern_cmp(AstNode *pat, std::unique_ptr<AstNode> lhs, RTLIL::Const k, int kind)
+{
+	auto loc = pat->location;
+	int w = GetSize(k);
 	std::vector<RTLIL::State> mask(w, RTLIL::State::S1);
 	bool masked = false;
 	for (int i = 0; i < w; i++) {
@@ -4533,16 +4545,15 @@ static std::unique_ptr<AstNode> lower_pattern(AstNode *pat, const std::string &b
 			masked = true;
 		}
 	}
-	// a compared x or z bit: under case, if and ?: the pattern compares
-	// exactly, and a two-state value never equals x or z (the formal
+	// a compared x or z bit: under case, if and ?: every bit is compared
+	// (under casez an x bit too), and a two-state value never equals x or z (the formal
 	// model has no x or z values; $eqx with an x/z constant is not
 	// modeled as unequal by every consumer)
 	for (int i = 0; i < w; i++)
 		if (k[i] != RTLIL::State::S0 && k[i] != RTLIL::State::S1) {
-			log_file_warning(pat->location.to_loc(), "Constant pattern has an x or z bit compared exactly (use casez or casex for don't cares): it never matches a two-state value.\n");
+			log_file_warning(pat->location.to_loc(), "Constant pattern has a compared x or z bit (casez ignores only z and ? bits, casex also x bits): it never matches a two-state value.\n");
 			return AstNode::mkconst_int(loc, 0, false, 1);
 		}
-	std::unique_ptr<AstNode> lhs = tagged_sel(loc, base, hi, lo);
 	if (masked)
 		lhs = std::make_unique<AstNode>(loc, AST_BIT_AND, std::move(lhs), AstNode::mkconst_bits(loc, mask, false));
 	return std::make_unique<AstNode>(loc, AST_EQX, std::move(lhs), AstNode::mkconst_bits(loc, k.to_bits(), false));
@@ -5467,8 +5478,23 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 			if (drv)
 				lhs = drv->clone();
 		}
-		// case matches: ? and z are don't-cares. ==? also treats x as one.
-		auto eq = inside_eq(location, lhs.get(), std::move(rhs), str != "meq");
+		std::unique_ptr<AstNode> eq;
+		if (str == "meq") {
+			// a constant expression pattern (IEEE 1800-2017 12.6, 12.6.1):
+			// the constant takes the type, so the width, of the matched value;
+			// only casez and casex have don't-care bits
+			if (rhs->type != AST_CONSTANT)
+				children[1]->input_error("A constant pattern must be a constant expression (IEEE 1800-2017 12.6).\n");
+			int kind = 0;
+			if (attributes.count(ID(sv_match_kind)))
+				kind = attributes.at(ID(sv_match_kind))->integer;
+			int w = 0;
+			bool sgn = false;
+			lhs->detectSignWidth(w, sgn);
+			eq = const_pattern_cmp(this, std::move(lhs), rhs->bitsAsConst(w, rhs->is_signed), kind);
+		} else
+			// ==? and !=?: x, z and ? bits of the right operand are don't-cares
+			eq = inside_eq(location, lhs.get(), std::move(rhs));
 		if (str == "wne")
 			eq = std::make_unique<AstNode>(location, AST_LOGIC_NOT, std::move(eq));
 		eq->location = location;

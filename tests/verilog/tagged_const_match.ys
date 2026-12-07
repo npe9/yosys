@@ -1,0 +1,23 @@
+# IEEE 1800-2017 12.6.1: a constant pattern under case/if/?: compares
+# every bit (casez ignores z/?, casex also x); the constant takes the
+# width of the matched value. Each pattern with a compared x/z bit warns.
+logger -expect warning "Constant pattern has a compared x or z bit" 4
+read_verilog -sv tagged_const_match.sv
+select -assert-none A:sv_degraded
+prep -top tagged_const_match
+sat -verify -prove ok 1
+design -reset
+logger -check-expected
+
+# a pattern must be a constant expression
+logger -expect error "A constant pattern must be a constant expression" 1
+read_verilog -sv <<EOT
+module n(input [3:0] a, b, output logic o);
+  always_comb begin
+    o = 0;
+    case (a) matches
+      b : o = 1;
+    endcase
+  end
+endmodule
+EOT

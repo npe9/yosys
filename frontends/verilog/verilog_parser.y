@@ -6524,8 +6524,9 @@ behavioral_stmt:
 		extra->case_type_stack.pop_back();
 		extra->ast_stack.pop_back();
 	} |
-	// IEEE 1800-2009 12.6.1: case (expr) matches. A constant pattern uses casez
-	// wildcards; an &&& expression must also be true for the item to be selected.
+	// IEEE 1800-2009 12.6.1: case (expr) matches. casez/casex make z (and x)
+	// bits of a pattern don't-cares (sv_match_kind on each item); an &&&
+	// expression must also be true for the item to be selected.
 	case_attr case_type TOK_LPAREN expr TOK_RPAREN TOK_MATCHES {
 		AstNode* node = extra->pushChild(std::make_unique<AstNode>(@$, AST_CASE, std::move($4)));
 		node->str = "\\matches";

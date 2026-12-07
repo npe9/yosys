@@ -1,0 +1,10 @@
+read_verilog -sv wildcard_eq_width.sv
+select -assert-none A:sv_degraded
+prep -top wildcard_eq_width
+sat -verify -prove ok 1
+design -reset
+
+read_verilog -sv wildcard_eq_width2.sv
+select -assert-none A:sv_degraded
+prep -top wildcard_eq_width2
+sat -verify -prove ok 1

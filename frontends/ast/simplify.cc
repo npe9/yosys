@@ -3463,16 +3463,27 @@ static std::unique_ptr<AstNode> inside_eq(AstSrcLocType loc, AstNode *lhs, std::
 	if (!wild)
 		return std::make_unique<AstNode>(loc, AST_EQ, lhs->clone(), std::move(item));
 
+	// IEEE 1800-2017 11.4.6: both operands of ==? extend to the wider
+	// width as for == (zero-extended unless both are signed).  Masking at
+	// the item's own width dropped the left operand's upper bits:
+	// `a8 ==? 4'b1???` was 1 for a8 = 8'hf8.
+	int lhs_w = 0;
+	bool lhs_signed = false;
+	lhs->detectSignWidth(lhs_w, lhs_signed);
+	bool both_signed = lhs_signed && item->is_signed;
+	int w = std::max(lhs_w, GetSize(item->bits));
+	RTLIL::Const ext = item->bitsAsConst(w, both_signed);
+
 	std::vector<RTLIL::State> mask, value;
-	mask.reserve(item->bits.size());
-	value.reserve(item->bits.size());
-	for (auto bit : item->bits) {
+	mask.reserve(w);
+	value.reserve(w);
+	for (auto bit : ext) {
 		bool dont_care = (x_wild && bit == RTLIL::State::Sx) || bit == RTLIL::State::Sz || bit == RTLIL::State::Sa;
 		mask.push_back(dont_care ? RTLIL::State::S0 : RTLIL::State::S1);
 		value.push_back(dont_care ? RTLIL::State::S0 : bit);
 	}
-	auto masked = std::make_unique<AstNode>(loc, AST_BIT_AND, lhs->clone(), AstNode::mkconst_bits(loc, mask, false));
-	return std::make_unique<AstNode>(loc, AST_EQ, std::move(masked), AstNode::mkconst_bits(loc, value, false));
+	auto masked = std::make_unique<AstNode>(loc, AST_BIT_AND, lhs->clone(), AstNode::mkconst_bits(loc, mask, both_signed));
+	return std::make_unique<AstNode>(loc, AST_EQ, std::move(masked), AstNode::mkconst_bits(loc, value, both_signed));
 }
 
 // convert the AST into a simpler AST that has all parameters substituted by their

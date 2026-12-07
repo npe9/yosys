@@ -1,0 +1,16 @@
+# an operator after a tagged pattern's constant ends the pattern
+# (`tagged Some 3 + 4' is `(tagged Some 3) + 4'): refused, not matched
+logger -expect error "is used as an operand: a pattern is one of" 1
+read_verilog -sv <<EOT
+module bad(input [7:0] d, output logic o);
+  typedef union tagged { void None; bit [7:0] Some; } opt;
+  opt v;
+  always_comb begin
+    v = tagged Some d;
+    o = 0;
+    case (v) matches
+      tagged Some 3 + 4 : o = 1;
+    endcase
+  end
+endmodule
+EOT

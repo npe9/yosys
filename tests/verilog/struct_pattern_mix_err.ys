@@ -1,0 +1,15 @@
+# a structure pattern with member names mixed with positional member patterns is refused (IEEE 1800-2017 12.6)
+logger -expect error "Structure pattern mixes member names and positional member patterns" 1
+read_verilog -sv <<EOF
+module bad(input [3:0] x, y, output logic [3:0] q);
+  typedef struct packed { bit [3:0] a, b; } ab;
+  ab w;
+  assign w = {x, y};
+  always_comb begin
+    q = 0;
+    case (w) matches
+      '{a: .p, 0} : q = p;
+    endcase
+  end
+endmodule
+EOF

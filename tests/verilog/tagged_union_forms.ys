@@ -1,0 +1,37 @@
+# Tagged union expressions and patterns (IEEE 1800-2017 11.9, 12.6):
+# - `tagged Some d' without parentheses: the member name after `tagged'
+#   read as a type name (`Some d' looks like a declaration), a syntax error;
+# - structure patterns with member names ('{b: 0, a: .p}) were a syntax
+#   error, and a constant one was compared positionally;
+# - `assign v = tagged Valid d' was refused.
+# Each module proves its outputs against values written without tagged
+# unions; tf_cont and tf_init check the tag bits of the layout.
+read_verilog -sv tagged_union_forms.sv
+select -assert-none A:sv_degraded
+hierarchy -top tf_paren
+proc; flatten; opt_clean
+check -assert
+sat -verify -prove ok 1
+design -reset
+read_verilog -sv tagged_union_forms.sv
+hierarchy -top tf_named
+proc; flatten; opt_clean
+check -assert
+sat -verify -prove ok 1
+design -reset
+read_verilog -sv tagged_union_forms.sv
+hierarchy -top tf_cont
+proc; flatten; opt_clean
+check -assert
+sat -verify -prove ok 1
+design -reset
+read_verilog -sv tagged_union_forms.sv
+hierarchy -top tf_gen
+proc; flatten; opt_clean
+check -assert
+sat -verify -prove ok 1
+design -reset
+read_verilog -sv tagged_union_forms.sv
+hierarchy -top tf_init
+proc; flatten; opt_clean
+sat -verify -prove ok 1

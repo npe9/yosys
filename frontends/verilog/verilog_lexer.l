@@ -146,6 +146,10 @@ static int frontend_verilog_class_tok = -1;
 // must not be claimed by the typedef lookahead (e.g. `new a[i]` would read
 // as a declaration `a[i] ...`)
 static int frontend_verilog_new_tok = -1;
+// sig_tok of the most recent `tagged'; the member name after it is always
+// an identifier, even where `Member payload' would look like `type name'
+// to the typedef lookahead (IEEE 1800-2017 11.9 `tagged Some d')
+static int frontend_verilog_tagged_tok = -1;
 // fe204: sig_tok of a dropped `virtual' (or the `interface' after it) that
 // starts a virtual interface declaration `virtual [interface] IF[.MP] v'
 // (IEEE 1800-2017 25.9): the declaration reads as `IF v', the modport, which
@@ -892,7 +896,7 @@ pullup|pulldown {
 "typedef" { SV_KEYWORD(parser::make_TOK_TYPEDEF(out_loc)); }
 "struct"  { SV_KEYWORD(parser::make_TOK_STRUCT(out_loc)); }
 "union"   { SV_KEYWORD(parser::make_TOK_UNION(out_loc)); }
-"tagged"  { SV_KEYWORD(parser::make_TOK_TAGGED(out_loc)); }
+"tagged"  { if (mode->sv) frontend_verilog_tagged_tok = frontend_verilog_sig_tok; SV_KEYWORD(parser::make_TOK_TAGGED(out_loc)); }
 "packed"  { SV_KEYWORD(parser::make_TOK_PACKED(out_loc)); }
 
 {UNSIGNED_NUMBER} {
@@ -997,6 +1001,10 @@ supply1 { return parser::make_TOK_SUPPLY1(out_loc); }
 		   expression head after `new` must not be claimed by the typedef
 		   lookahead either (see frontend_verilog_new_tok below). */
 		frontend_verilog_new_tok = frontend_verilog_sig_tok;
+		return parser::make_TOK_ID(std::make_unique<std::string>(s), out_loc);
+	}
+	if (frontend_verilog_tagged_tok == frontend_verilog_sig_tok - 1) {
+		/* the member name of `tagged member [payload]' */
 		return parser::make_TOK_ID(std::make_unique<std::string>(s), out_loc);
 	}
 	if (frontend_verilog_new_tok == frontend_verilog_sig_tok - 1) {

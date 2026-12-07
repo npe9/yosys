@@ -1496,7 +1496,7 @@
 
 %type <string_t> module_name_id
 %type <ast_t> range range_or_multirange non_opt_range non_opt_multirange param_unpacked param_packed wire_name_dims timing_event timing_events param_packed_multi
-%type <ast_t> ignspec_expr wire_type expr basic_expr concat_list assignment_pattern_list member_pattern_list rvalue lvalue lvalue_concat_list non_io_wire_type io_wire_type alias_lvalues match_filter type_operand opt_type_cast
+%type <ast_t> ignspec_expr wire_type expr basic_expr concat_list assignment_pattern_list tagged_expr tagged_payload pattern_leaf rvalue lvalue lvalue_concat_list non_io_wire_type io_wire_type alias_lvalues match_filter type_operand opt_type_cast
 %type <string_t> sva_seq_method opt_label opt_sva_label tok_prim_wrapper hierarchical_id hierarchical_type_id integral_number
 %type <string_t> bind_instance_list
 %type <string_t> type_name bind_name static_method_name scoped_type_name foreach_dotted_opt class_name rs_ident
@@ -1563,7 +1563,7 @@
 // +1 (2026-11-02, fe99): after `initial', `@' is shifted into the one-shot
 // `initial @(edge) stmt' rule instead of reducing toward a statement-level
 // event control (which the rule covers, with its degradations)
-%expect 141
+%expect 144
 
 %precedence FAKE_THEN
 %precedence TOK_ELSE
@@ -7643,25 +7643,12 @@ basic_expr:
 	// IEEE 1800-2017 11.9 / 12.6: a tagged union expression or pattern
 	// `tagged member [payload]' is kept as AST_SVA "tagged" (member name
 	// in sv_tag_member); simplify lowers it by the union's layout: as the
-	// right-hand side of a procedural assignment (writes tag and payload)
-	// or as a `matches' pattern (tag compare, member patterns, pattern
-	// variable bindings), and refuses it anywhere else.
-	TOK_TAGGED TOK_ID TOK_LPAREN expr TOK_RPAREN {
-		$$ = mk_tagged(@$, *$2, std::move($4));
-	} |
-	TOK_TAGGED TOK_ID OP_CAST TOK_LCURL member_pattern_list optional_comma TOK_RCURL {
-		$$ = mk_tagged(@$, *$2, std::move($5));
-	} |
-	TOK_TAGGED TOK_ID TOK_DOT TOK_ID {
-		// `tagged member .v': binds the member value to pattern variable v
-		$$ = mk_tagged(@$, *$2, mk_pattern_var(@3, *$4));
-	} |
-	TOK_TAGGED TOK_ID TOK_WILDCARD_CONNECT {
-		$$ = mk_tagged(@$, *$2, mk_sva(@3, "pwild"));
-	} |
-	TOK_TAGGED TOK_ID {
-		// tag-only value `tagged member' for a void member
-		$$ = mk_tagged(@$, *$2, nullptr);
+	// whole right-hand side of a procedural or continuous assignment
+	// (writes tag and payload) or as a `matches' pattern (tag compare,
+	// member patterns, pattern variable bindings), and refuses it
+	// anywhere else.
+	tagged_expr {
+		$$ = std::move($1);
 	} |
 	TOK_ID rvalue {
 		// Class copy-constructor call `new <expr>` (IEEE 8.12): `new` lexes
@@ -8091,6 +8078,72 @@ with_slice:
 		(void)$3;
 	};
 
+// IEEE 1800-2017 11.9 / 12.6: `tagged member [payload]'. Without
+// parentheses the payload is a primary (an identifier with selects, a
+// number, a concatenation, a nested tagged expression); a following
+// operator ends the tagged expression, so `tagged M a + 1' is
+// `(tagged M a) + 1', which simplify refuses as an operand.
+tagged_expr:
+	TOK_TAGGED TOK_ID TOK_LPAREN expr TOK_RPAREN {
+		$$ = mk_tagged(@$, *$2, std::move($4));
+	} |
+	TOK_TAGGED TOK_ID OP_CAST TOK_LCURL assignment_pattern_list optional_comma TOK_RCURL {
+		$$ = mk_tagged(@$, *$2, std::move($5));
+	} |
+	TOK_TAGGED TOK_ID TOK_DOT TOK_ID {
+		// `tagged member .v': binds the member value to pattern variable v
+		$$ = mk_tagged(@$, *$2, mk_pattern_var(@3, *$4));
+	} |
+	TOK_TAGGED TOK_ID TOK_WILDCARD_CONNECT {
+		$$ = mk_tagged(@$, *$2, mk_sva(@3, "pwild"));
+	} |
+	TOK_TAGGED TOK_ID tagged_payload {
+		$$ = mk_tagged(@$, *$2, std::move($3));
+	} |
+	TOK_TAGGED TOK_ID {
+		// tag-only value `tagged member' for a void member
+		$$ = mk_tagged(@$, *$2, nullptr);
+	};
+
+tagged_payload:
+	rvalue {
+		$$ = std::move($1);
+	} |
+	integral_number {
+		ConstParser p{@1};
+		$$ = p.const2ast(*$1, extra->case_type_stack.size() == 0 ? 0 : extra->case_type_stack.back(), !mode->lib);
+		SET_AST_NODE_LOC($$.get(), @1, @1);
+		if ($$ == nullptr)
+			log_error("Value conversion failed: `%s'\n", *$1);
+	} |
+	TOK_LCURL concat_list TOK_RCURL {
+		$$ = std::move($2);
+	} |
+	tagged_expr {
+		$$ = std::move($1);
+	} |
+	// casts (`tagged M 32'(x)', `tagged M int'(x)'): the cast is part
+	// of the payload, not applied to the tagged expression
+	rvalue OP_CAST TOK_LPAREN expr TOK_RPAREN {
+		$$ = std::make_unique<AstNode>(@$, AST_CAST_SIZE, std::move($1), std::move($4));
+	} |
+	integral_number OP_CAST TOK_LPAREN expr TOK_RPAREN {
+		ConstParser p{@1};
+		auto size = p.const2ast(*$1, extra->case_type_stack.size() == 0 ? 0 : extra->case_type_stack.back(), !mode->lib);
+		if (size == nullptr)
+			log_error("Value conversion failed: `%s'\n", *$1);
+		$$ = std::make_unique<AstNode>(@$, AST_CAST_SIZE, std::move(size), std::move($4));
+	} |
+	typedef_base_type OP_CAST TOK_LPAREN expr TOK_RPAREN {
+		$$ = std::make_unique<AstNode>(@$, AST_CAST_SIZE, std::move($1), std::move($4));
+	} |
+	TOK_SIGNED OP_CAST TOK_LPAREN expr TOK_RPAREN {
+		$$ = std::make_unique<AstNode>(@$, AST_TO_SIGNED, std::move($4));
+	} |
+	TOK_UNSIGNED OP_CAST TOK_LPAREN expr TOK_RPAREN {
+		$$ = std::make_unique<AstNode>(@$, AST_TO_UNSIGNED, std::move($4));
+	};
+
 assignment_pattern_list:
 	%empty {
 		$$ = std::make_unique<AstNode>(@$, AST_ASSIGN_PATTERN);
@@ -8108,6 +8161,16 @@ assignment_pattern_list:
 		$$->children.push_back(std::move(rep));
 	} |
 	TOK_ID TOK_COL expr {
+		$$ = std::make_unique<AstNode>(@$, AST_ASSIGN_PATTERN);
+		$3->set_attribute(ID(sv_member), AstNode::mkconst_str(@1, *$1));
+		$$->children.push_back(std::move($3));
+	} |
+	pattern_leaf {
+		// a structure pattern item `.v' or `.*' (IEEE 1800-2017 12.6)
+		$$ = std::make_unique<AstNode>(@$, AST_ASSIGN_PATTERN);
+		$$->children.push_back(std::move($1));
+	} |
+	TOK_ID TOK_COL pattern_leaf {
 		$$ = std::make_unique<AstNode>(@$, AST_ASSIGN_PATTERN);
 		$3->set_attribute(ID(sv_member), AstNode::mkconst_str(@1, *$1));
 		$$->children.push_back(std::move($3));
@@ -8145,6 +8208,15 @@ assignment_pattern_list:
 		$5->set_attribute(ID(sv_member), AstNode::mkconst_str(@3, *$3));
 		$$->children.push_back(std::move($5));
 	} |
+	assignment_pattern_list TOK_COMMA pattern_leaf {
+		$$ = std::move($1);
+		$$->children.push_back(std::move($3));
+	} |
+	assignment_pattern_list TOK_COMMA TOK_ID TOK_COL pattern_leaf {
+		$$ = std::move($1);
+		$5->set_attribute(ID(sv_member), AstNode::mkconst_str(@3, *$3));
+		$$->children.push_back(std::move($5));
+	} |
 	assignment_pattern_list TOK_COMMA integral_number TOK_COL expr {
 		$$ = std::move($1);
 		$5->set_attribute(ID(sv_index), sva_num(@3, *$3, extra->case_type_stack));
@@ -8166,34 +8238,14 @@ assignment_pattern_list:
 		$$->children.push_back(std::move($5));
 	};
 
-member_pattern_list:
-	%empty {
-		$$ = std::make_unique<AstNode>(@$, AST_ASSIGN_PATTERN);
-	} |
-	expr {
-		$$ = std::make_unique<AstNode>(@$, AST_ASSIGN_PATTERN);
-		$$->children.push_back(std::move($1));
-	} |
+// the leaves of a pattern that are not expressions: a pattern variable
+// `.v' and the wildcard `.*' (IEEE 1800-2017 12.6)
+pattern_leaf:
 	TOK_DOT TOK_ID {
-		// `.id' binds the member to a pattern variable (IEEE 1800-2017 12.6)
-		$$ = std::make_unique<AstNode>(@$, AST_ASSIGN_PATTERN);
-		$$->children.push_back(mk_pattern_var(@1, *$2));
+		$$ = mk_pattern_var(@1, *$2);
 	} |
 	TOK_WILDCARD_CONNECT {
-		$$ = std::make_unique<AstNode>(@$, AST_ASSIGN_PATTERN);
-		$$->children.push_back(mk_sva(@1, "pwild"));
-	} |
-	member_pattern_list TOK_COMMA expr {
-		$$ = std::move($1);
-		$$->children.push_back(std::move($3));
-	} |
-	member_pattern_list TOK_COMMA TOK_DOT TOK_ID {
-		$$ = std::move($1);
-		$$->children.push_back(mk_pattern_var(@3, *$4));
-	} |
-	member_pattern_list TOK_COMMA TOK_WILDCARD_CONNECT {
-		$$ = std::move($1);
-		$$->children.push_back(mk_sva(@3, "pwild"));
+		$$ = mk_sva(@1, "pwild");
 	};
 
 integral_number:

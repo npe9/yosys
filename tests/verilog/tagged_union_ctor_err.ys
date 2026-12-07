@@ -1,11 +1,12 @@
-# a tagged union value outside a procedural assignment's right-hand side
-# (here a continuous assignment) is refused: its tag would be lost
-logger -expect error "Tagged union expression or pattern `tagged Valid' is only supported as the value of a procedural assignment" 1
+# a tagged union value used as an operand is refused: its tag would be
+# lost. Without parentheses the payload is a primary, so an operator ends
+# the tagged expression: `tagged Valid d + 1' is `(tagged Valid d) + 1'.
+logger -expect error "Tagged union expression or pattern `tagged Valid' is only supported as the whole value assigned to a tagged union variable" 1
 read_verilog -sv <<EOT
 module bad(input [31:0] d, output [32:0] o);
   typedef union tagged { void Invalid; int Valid; } vint;
   vint v;
-  assign v = tagged Valid (d);
+  assign v = tagged Valid d + 1;
   assign o = v;
 endmodule
 EOT

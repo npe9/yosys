@@ -4392,7 +4392,12 @@ static bool tagged_resolve(const std::string &name, std::string &base, AstNode *
 {
 	if (name.empty() || !current_scope.count(name))
 		return false;
+	// the variable is the shortest dotted prefix that names a wire: a
+	// generate-block name (`G[0].w') has dots before the member path
 	size_t dot = name.find('.');
+	while (dot != std::string::npos && !(current_scope.count(name.substr(0, dot)) &&
+			current_scope.at(name.substr(0, dot)) && current_scope.at(name.substr(0, dot))->type == AST_WIRE))
+		dot = name.find('.', dot + 1);
 	base = dot == std::string::npos ? name : name.substr(0, dot);
 	if (!current_scope.count(base))
 		return false;
@@ -4504,21 +4509,51 @@ static std::unique_ptr<AstNode> lower_pattern(AstNode *pat, const std::string &b
 		}
 		return cond;
 	}
-	if (pat->type == AST_ASSIGN_PATTERN && contains_pattern_node(pat)) {
+	if (pat->type == AST_ASSIGN_PATTERN) {
+		// a structure pattern '{p, ...} or '{member: p, ...}; with member
+		// names the order does not matter and omitted members are ignored
 		if (tnode->type != AST_STRUCT)
 			pat->input_error("Structure pattern '{...} is matched against a value that is not a structure.\n");
 		std::vector<AstNode *> members;
 		for (auto &c : tnode->children)
 			if (c && (c->type == AST_STRUCT_ITEM || c->type == AST_STRUCT || c->type == AST_UNION))
 				members.push_back(c.get());
-		if (GetSize(pat->children) != GetSize(members))
-			pat->input_error("Structure pattern has %d member patterns, the structure has %d members.\n", GetSize(pat->children), GetSize(members));
+		int named = 0;
+		for (auto &item : pat->children) {
+			if (item->attributes.count(ID(sv_index)) || item->attributes.count(ID(sv_typekey)) || item->attributes.count(ID(sv_strkey)) ||
+					item->attributes.count(ID(sv_pattern_rep)) ||
+					(item->attributes.count(ID(sv_member)) && item->attributes.at(ID(sv_member))->str == "default"))
+				item->input_error("A structure pattern item is a pattern or `member: pattern' (IEEE 1800-2017 12.6); index, type, default and replication keys are not patterns.\n");
+			if (item->attributes.count(ID(sv_member)))
+				named++;
+		}
+		if (named != 0 && named != GetSize(pat->children))
+			pat->input_error("Structure pattern mixes member names and positional member patterns (IEEE 1800-2017 12.6).\n");
+		std::vector<AstNode *> items(GetSize(members), nullptr);
+		if (named == 0) {
+			if (GetSize(pat->children) != GetSize(members))
+				pat->input_error("Structure pattern has %d member patterns, the structure has %d members.\n", GetSize(pat->children), GetSize(members));
+			for (int i = 0; i < GetSize(members); i++)
+				items[i] = pat->children[i].get();
+		} else {
+			for (auto &item : pat->children) {
+				std::string n = item->attributes.at(ID(sv_member))->str;
+				int i = 0;
+				// member names are kept without the leading backslash
+				while (i < GetSize(members) && members[i]->str != n && "\\" + members[i]->str != n)
+					i++;
+				if (i == GetSize(members))
+					item->input_error("Structure pattern names `%s', which is not a member of the structure.\n", n.c_str() + (n[0] == '\\'));
+				if (items[i])
+					item->input_error("Structure pattern names member `%s' more than once.\n", n.c_str() + (n[0] == '\\'));
+				items[i] = item.get();
+			}
+		}
 		std::unique_ptr<AstNode> cond;
 		for (int i = 0; i < GetSize(members); i++) {
-			AstNode *item = pat->children[i].get();
-			if (item->attributes.count(ID(sv_member)))
-				item->input_error("Structure pattern with member names is not supported.\n");
-			auto sub = lower_pattern(item, base, members[i], kind, binds);
+			if (!items[i])
+				continue;
+			auto sub = lower_pattern(items[i], base, members[i], kind, binds);
 			cond = cond ? std::make_unique<AstNode>(loc, AST_LOGIC_AND, std::move(cond), std::move(sub)) : std::move(sub);
 		}
 		return cond ? std::move(cond) : AstNode::mkconst_int(loc, 1, false, 1);
@@ -4526,7 +4561,7 @@ static std::unique_ptr<AstNode> lower_pattern(AstNode *pat, const std::string &b
 	// a constant expression pattern: equal to the member value, the
 	// constant converted to the member's width as by an assignment
 	if (contains_pattern_node(pat))
-		pat->input_error("Unsupported pattern form.\n");
+		pat->input_error("A tagged or structure pattern, `.v' or `.*' is used as an operand: a pattern is one of `.v', `.*', a constant expression, `tagged m [pattern]' and '{...} (IEEE 1800-2017 12.6); an unparenthesized operator ends a tagged pattern, so write `tagged m (a + b)'.\n");
 	auto c = pat->clone();
 	while (c->simplify(true, 1, -1, false)) { }
 	if (c->type != AST_CONSTANT)
@@ -4594,9 +4629,23 @@ static std::unique_ptr<AstNode> lower_match(AstNode *m, std::vector<PatternBind>
 	return cond;
 }
 
+// a pattern that is lowered structurally: a tagged or structure pattern,
+// or one containing a pattern variable or wildcard
+static bool is_structured_pattern(const AstNode *n)
+{
+	if (!n)
+		return false;
+	if (is_pattern_node(n) || n->type == AST_ASSIGN_PATTERN)
+		return true;
+	for (auto &c : n->children)
+		if (is_structured_pattern(c.get()))
+			return true;
+	return false;
+}
+
 static bool is_pattern_match(const AstNode *n)
 {
-	return n && n->type == AST_SVA && n->str == "meq" && GetSize(n->children) >= 2 && contains_pattern_node(n->children[1].get());
+	return n && n->type == AST_SVA && n->str == "meq" && GetSize(n->children) >= 2 && is_structured_pattern(n->children[1].get());
 }
 
 // the read of a bound pattern variable in an expression: the member bits
@@ -4864,9 +4913,16 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 		str.clear();
 		fixup_hierarchy_flags(true);
 	}
+	// a continuous `assign lhs = tagged ...' (in a generate block, simplified
+	// before it is moved into the module): the module splices it into
+	// member and tag assignments (above), so it is left as it is here
+	if (type == AST_ASSIGN && GetSize(children) == 2 && children[1] && children[1]->type == AST_SVA && children[1]->str == "tagged") {
+		recursion_counter--;
+		return false;
+	}
 	if (is_pattern_node(this)) {
 		if (str == "tagged")
-			input_error("Tagged union expression or pattern `tagged %s' is only supported as the value of a procedural assignment to a tagged union variable, or as a pattern after `matches' (IEEE 1800-2017 11.9, 12.6).\n",
+			input_error("Tagged union expression or pattern `tagged %s' is only supported as the whole value assigned to a tagged union variable (a procedural or continuous assignment, or a declaration's initial value), or as a pattern after `matches' (IEEE 1800-2017 11.9, 12.6).\n",
 					tag_member_name(this).c_str() + 1);
 		input_error("Pattern `%s' is only supported in a pattern after `matches' (IEEE 1800-2017 12.6).\n", str == "pwild" ? ".*" : ("." + pattern_var_name(this).substr(1)).c_str());
 	}
@@ -8082,6 +8138,24 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 	for (size_t i = 0; i < children.size(); i++) {
 		if (!children[i])
 			continue;
+		// `assign lhs = tagged m payload' (IEEE 1800-2017 11.9): continuous
+		// assignments of the member value and of the tag, in its place
+		if ((type == AST_MODULE || type == AST_INTERFACE) && children[i]->type == AST_ASSIGN && GetSize(children[i]->children) == 2 &&
+				children[i]->children[1] && children[i]->children[1]->type == AST_SVA && children[i]->children[1]->str == "tagged") {
+			AstNode *a = children[i].get();
+			if (a->children[0]->type != AST_IDENTIFIER || !a->children[0]->children.empty())
+				a->children[1]->input_error("Tagged union expression `tagged %s' is only supported as the value assigned to a variable (or a member of one) of a tagged union type.\n",
+						tag_member_name(a->children[1].get()).c_str() + 1);
+			std::vector<std::unique_ptr<AstNode>> stmts;
+			construct_tagged(a, a->children[0]->str, a->children[1].get(), stmts);
+			children.erase(children.begin() + i);
+			for (size_t k = 0; k < stmts.size(); k++)
+				children.insert(children.begin() + i + k, std::move(stmts[k]));
+			fixup_hierarchy_flags(true);
+			did_something = true;
+			if (i >= children.size() || !children[i])
+				continue;
+		}
 		bool did_something_here = true;
 		bool backup_flag_autowire = flag_autowire;
 		bool backup_unevaluated_tern_branch = unevaluated_tern_branch;

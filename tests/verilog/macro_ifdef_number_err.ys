@@ -1,0 +1,7 @@
+# `ifdef 12: a macro name starts with an identifier (IEEE 1800-2017 22.5.1)
+logger -expect error "The `ifdef name `12' does not start with an identifier" 1
+read_verilog -sv <<EOT
+`ifdef 12
+`endif
+module m(output o); assign o = 1; endmodule
+EOT

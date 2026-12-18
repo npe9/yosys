@@ -1,0 +1,7 @@
+# a macro argument that does not start with an identifier is no `define name
+logger -expect error "The `define name `1x' does not start with an identifier" 1
+read_verilog -sv <<EOT
+`define DEF(a) `define a 1
+`DEF(1x)
+module m(output o); assign o = 1; endmodule
+EOT

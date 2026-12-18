@@ -1,0 +1,38 @@
+# `` joins text without making one token of it (IEEE 1800-2017 22.5.1): the
+# name of a `define/`undef/`ifdef/`ifndef/`elsif is the identifier the
+# pasted text starts with, and the rest is the text after the name.  The
+# whole pasted text used to be taken as the name (F_A + 2 +), which no use
+# or test of F_A could match.
+read_verilog -sv <<EOT
+`define DEF(a) `define F_``a 1
+`define MKF(a) `define G_``a
+`define UND(a) `undef F_``a
+`define SEL(a) `ifdef S_``a assign p = 1; `else assign p = 0; assign q = 0; `endif
+`define NSEL(a) `ifndef N_``a assign r = 1; `else assign r = 0; assign s = 0; `endif
+`define ESEL(a) `ifdef NOPE assign t = 0; `elsif S_``a assign t = 1; `else assign t = 0; assign u = 0; `endif
+`define STR(a) `ifdef STOP_``a assign v = 0; `else assign v = 1; `endif
+`DEF(A + 2 +)
+`DEF(1+2+)
+`DEF(B)
+`MKF(X(y) ((y) + 1))
+`define S_K
+module top(output [3:0] a, b, g, output p, q, r, s, t, u, v, w, x);
+  assign a = 3 `F_A;
+  assign b = 4 `F_1;
+  assign g = `G_X(6);
+  `SEL(K assign q = 1;)
+  `NSEL(K assign s = 1;)
+  `ESEL(K assign u = 1;)
+  `STR("hello")
+  `UND(B assign w = 1;)
+`ifdef F_B
+  assign x = 0;
+`else
+  assign x = 1;
+`endif
+endmodule
+EOT
+hierarchy -top top
+proc
+check -assert
+sat -verify -prove a 4'd6 -prove b 4'd7 -prove g 4'd7 -prove p 1 -prove q 1 -prove r 1 -prove s 1 -prove t 1 -prove u 1 -prove v 1 -prove w 1 -prove x 1

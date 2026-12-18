@@ -538,6 +538,22 @@ static std::string directive_name(const define_map_t &defines, std::string name)
 	return name;
 }
 
+// Length of the simple (IEEE 1800-2017 5.6) or escaped (5.6.1) identifier
+// at the start of text; 0 if there is none.
+static size_t leading_identifier(const std::string &text)
+{
+	size_t n = 0;
+	if (!text.empty() && text[0] == '\\') {
+		for (n = 1; n < text.size() && text[n] > ' ' && text[n] <= '~'; n++) { }
+		return n > 1 ? n : 0;
+	}
+	if (text.empty() || !(isalpha((unsigned char)text[0]) || text[0] == '_'))
+		return 0;
+	while (n < text.size() && (isalnum((unsigned char)text[n]) || text[n] == '_' || text[n] == '$'))
+		n++;
+	return n;
+}
+
 // The name of a `ifdef/`ifndef/`elsif/`define/`undef.  Inside a macro body
 // it may be built by token pasting, `ifdef STOP_``a1 or `define F_``a1 1
 // (IEEE 1800-2017 22.5.1): glue each ``-joined piece on, resolving argument
@@ -572,6 +588,19 @@ static std::string read_directive_name(const define_map_t &defines, const std::s
 	}
 	if (live && name.empty())
 		log_error("Missing macro name after %s.\n", directive.c_str());
+	// The name is a text_macro_identifier (IEEE 1800-2017 22.5.1, 5.6).  ``
+	// joins text, it does not make one token of it: STOP_``a1 with a1 =
+	// "hello" is the name STOP_ and then a string, and `define F_``a 1 with
+	// a = A B is `define F_A B 1.  What follows the identifier is put back
+	// as the text after the name.
+	if (live) {
+		size_t n = leading_identifier(name);
+		if (n == 0)
+			log_error("The %s name `%s' does not start with an identifier (IEEE 1800-2017 22.5.1).\n",
+					directive.c_str(), name.c_str());
+		insert_input(name.substr(n));
+		name.resize(n);
+	}
 	return name;
 }
 

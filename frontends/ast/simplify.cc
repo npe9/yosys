@@ -4312,6 +4312,155 @@ static bool plain_function_result(const AstNode *fn, int &width, bool &is_signed
 	return true;
 }
 
+// The accesses to a memory in initial blocks, in execution order.  A write
+// becomes an AST_MEMINIT, which has no place in time, so each access records
+// its initial block (port_id; also on the AST_INITIAL, which stage 2 may
+// visit more than once) and its position in it (integer).  Stage 2 lowers the
+// statements in order, with calls inlined and loops unrolled.  A nonblocking
+// write takes effect after the whole block.
+static int init_mem_block_count;
+static uint32_t init_mem_access_count;
+static const uint32_t INIT_MEM_NBA = ~uint32_t(0);
+
+static void stamp_init_mem_access(AstNode *node, bool nonblocking)
+{
+	if (!current_always || current_always->type != AST_INITIAL)
+		return;
+	if (current_always->port_id == 0)
+		current_always->port_id = ++init_mem_block_count;
+	node->port_id = current_always->port_id;
+	node->integer = nonblocking ? INIT_MEM_NBA : ++init_mem_access_count;
+}
+
+// the word a constant memory address selects; false for an address that may
+// select any word
+static bool init_mem_const_addr(AstNode *addr, int &word)
+{
+	if (!addr || addr->type != AST_CONSTANT)
+		return false;
+	RTLIL::Const val = addr->bitsAsConst();
+	if (!val.is_fully_def() || GetSize(val) == 0)
+		return false;
+	for (int i = 30; i < GetSize(val); i++)
+		if (val[i] == State::S1)
+			return false;
+	// a negative index in fewer than 31 bits
+	if (addr->is_signed && val[GetSize(val)-1] == State::S1)
+		return false;
+	word = val.as_int();
+	return true;
+}
+
+// Order the accesses that initial blocks make to the memories of a module
+// (IEEE 1800-2017 10.4.1): the $meminit of a later write has the higher
+// priority, and a read that a later write of its own block may overwrite
+// reads a copy of the memory that has only the writes before the read.
+static void order_init_mem_accesses(AstNode *mod)
+{
+	typedef std::pair<int, uint32_t> stamp_t; // block, position
+	auto stamp_of = [](const AstNode *n) { return stamp_t(n->port_id, n->integer); };
+
+	std::vector<size_t> slots;
+	for (size_t i = 0; i < mod->children.size(); i++)
+		if (mod->children[i] && mod->children[i]->type == AST_MEMINIT && mod->children[i]->id2ast)
+			slots.push_back(i);
+	if (slots.empty())
+		return;
+
+	std::vector<std::unique_ptr<AstNode>> sorted;
+	for (auto i : slots)
+		sorted.push_back(std::move(mod->children[i]));
+	std::stable_sort(sorted.begin(), sorted.end(), [&](const std::unique_ptr<AstNode> &a, const std::unique_ptr<AstNode> &b) {
+		return stamp_of(a.get()) < stamp_of(b.get());
+	});
+
+	struct MemInits {
+		std::vector<AstNode*> all;
+		dict<int, std::vector<int>> by_word; // writes of one known word
+		std::vector<int> any_word;
+	};
+	dict<AstNode*, MemInits> mems;
+	for (size_t i = 0; i < slots.size(); i++) {
+		AstNode *init = sorted[i].get();
+		MemInits &mi = mems[init->id2ast];
+		int idx = GetSize(mi.all), word;
+		mi.all.push_back(init);
+		if (init->children[3]->type == AST_CONSTANT && init->children[3]->asInt(false) == 1 &&
+				init_mem_const_addr(init->children[0].get(), word))
+			mi.by_word[word].push_back(idx);
+		else
+			mi.any_word.push_back(idx);
+		mod->children[slots[i]] = std::move(sorted[i]);
+	}
+
+	std::vector<AstNode*> reads;
+	std::function<void(AstNode*)> find_reads = [&](AstNode *node) {
+		if (node->type == AST_FUNCTION || node->type == AST_TASK)
+			return;
+		if (node->type == AST_MEMRD && node->port_id != 0 && mems.count(node->id2ast))
+			reads.push_back(node);
+		for (auto &child : node->children)
+			if (child)
+				find_reads(child.get());
+	};
+	find_reads(mod);
+
+	dict<std::pair<AstNode*, std::vector<int>>, AstNode*> copies;
+	for (auto read : reads)
+	{
+		AstNode *mem = read->id2ast;
+		MemInits &mi = mems.at(mem);
+		std::vector<int> before;
+		bool overwritten = false;
+
+		// the writes are sorted, so a list is done at the first later block
+		auto scan = [&](const std::vector<int> &list) {
+			for (int idx : list) {
+				if (stamp_of(mi.all[idx]) < stamp_of(read)) {
+					before.push_back(idx);
+					continue;
+				}
+				overwritten = mi.all[idx]->port_id == read->port_id || overwritten;
+				break;
+			}
+		};
+		int word;
+		if (init_mem_const_addr(read->children[0].get(), word)) {
+			scan(mi.any_word);
+			if (mi.by_word.count(word))
+				scan(mi.by_word.at(word));
+			std::sort(before.begin(), before.end());
+		} else {
+			std::vector<int> every(mi.all.size());
+			std::iota(every.begin(), every.end(), 0);
+			scan(every);
+		}
+		if (!overwritten)
+			continue;
+
+		AstNode *&copy = copies[{mem, before}];
+		if (copy == nullptr) {
+			auto owned = mem->clone();
+			copy = owned.get();
+			copy->str = stringf("$initmem$%s$%d", mem->str, autoidx++);
+			for (auto it = copy->attributes.begin(); it != copy->attributes.end(); )
+				if (it->first.in(ID::src, ID(sv_2state)))
+					++it;
+				else
+					it = copy->attributes.erase(it);
+			mod->children.push_back(std::move(owned));
+			for (int idx : before) {
+				auto init = mi.all[idx]->clone();
+				init->str = copy->str;
+				init->id2ast = copy;
+				mod->children.push_back(std::move(init));
+			}
+		}
+		read->str = copy->str;
+		read->id2ast = copy;
+	}
+}
+
 // The element indices mem2reg gives a memory (after meminfo has filled in
 // its ranges). Upstream numbers the registers 0..max(l,r), so `[3:1]' also
 // gets an element `[0]' and an address is the declared index itself. A
@@ -6265,6 +6414,7 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 		}
 
 		while (simplify(const_fold, 2, width_hint, sign_hint)) { }
+		order_init_mem_accesses(this);
 		recursion_counter--;
 		return false;
 	}
@@ -8203,7 +8353,13 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 			if (did_something_here)
 				did_something = true;
 		}
-		if (stage == 2 && i < children.size() && children[i] && children[i]->type == AST_INITIAL && current_ast_mod != this) {
+		if (stage == 2 && type == AST_BLOCK && i < children.size() && children[i] && children[i]->type == AST_MEMINIT) {
+			stamp_init_mem_access(children[i].get(), false);
+			current_ast_mod->children.push_back(std::move(children[i]));
+			children.erase(children.begin() + (i--));
+			did_something = true;
+		}
+		else if (stage == 2 && i < children.size() && children[i] && children[i]->type == AST_INITIAL && current_ast_mod != this) {
 			current_ast_mod->children.push_back(std::move(children[i]));
 			children.erase(children.begin() + (i--));
 			did_something = true;
@@ -11194,6 +11350,7 @@ skip_dynamic_range_lvalue_expansion:;
 		newNode = std::make_unique<AstNode>(location, AST_MEMRD, children[0]->children[0]->clone());
 		newNode->str = str;
 		newNode->id2ast = id2ast;
+		stamp_init_mem_access(newNode.get(), false);
 		goto apply_newNode;
 	}
 
@@ -11222,6 +11379,7 @@ skip_dynamic_range_lvalue_expansion:;
 				auto rd = std::make_unique<AstNode>(location, AST_MEMRD, mkconst_int(location, sel_lo + i, true));
 				rd->str = str;
 				rd->id2ast = id2ast;
+				stamp_init_mem_access(rd.get(), false);
 				newNode->children.push_back(std::move(rd));
 			}
 			goto apply_newNode;
@@ -12258,6 +12416,7 @@ skip_array_expand:;
 			current_memwr_visible[wrnode->str].insert(portid);
 			current_always->children.push_back(std::move(wrnode));
 		} else {
+			stamp_init_mem_access(wrnode.get(), type == AST_ASSIGN_LE);
 			current_ast_mod->children.push_back(std::move(wrnode));
 		}
 
@@ -14173,7 +14332,10 @@ std::unique_ptr<AstNode> AstNode::readmem(bool is_readmemh, std::string mem_file
 					meminit_bits.clear();
 					meminit_size = 0;
 
-					current_ast_mod->children.push_back(std::move(meminit_owned));
+					// kept in its place in the initial block, so that it is
+					// ordered with the block's other accesses; stage 2 moves
+					// it to the module (or mem2reg replaces it)
+					block->children.push_back(std::move(meminit_owned));
 					next_meminit_cursor = cursor;
 				}
 

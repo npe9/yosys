@@ -1,0 +1,31 @@
+# Reads of a memory in an initial block that a later write of the same block
+# overwrites: the writes become $meminit cells, which all act at time 0, so
+# such a read used to see the last write. It now reads a copy of the memory
+# with the writes before the read only. Every bit of ok is one check;
+# the expected values agree with Verilator.
+read_verilog -sv mem_init_read_order.sv
+# the memories are kept, and read through copies where a write follows
+select -assert-any t:$memrd
+select -assert-count 2 m:$initmem$*m1$*
+select -assert-count 1 m:$initmem$*m2$*
+select -assert-count 1 m:$initmem$*ma$*
+# a read that no later write can change reads the memory itself
+select -assert-none m:$initmem$*me$*
+hierarchy -top mem_init_read_order
+proc; opt_clean; memory -nomap; opt -full; memory_map; opt -full
+sat -verify -prove ok 25'h1ffffff
+design -reset
+
+# the same with the nomem2reg attribute and a word read before any write of
+# the block: the declaration's value
+read_verilog -sv <<EOT
+module n(output [7:0] a, b);
+  (* nomem2reg *) logic [7:0] m [0:3] = '{1, 2, 3, 4};
+  logic [7:0] r, s;
+  initial begin r = m[1]; m[1] = 8'h22; s = m[1]; end
+  assign a = r, b = s;
+endmodule
+EOT
+select -assert-count 1 m:$initmem$*
+proc; opt_clean; memory -nomap; opt -full; memory_map; opt -full
+sat -verify -prove a 8'h02 -prove b 8'h22

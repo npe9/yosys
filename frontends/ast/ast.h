@@ -528,6 +528,10 @@ namespace AST_INTERNAL
 	extern std::map<std::string, AST::AstNode*> current_scope;
 	extern const dict<RTLIL::SigBit, RTLIL::SigBit> *genRTLIL_subst_ptr;
 	extern RTLIL::SigSpec ignoreThisSignalsInInitial;
+	// the values of a module's variables at time 0, while its initial
+	// blocks are converted (genrtlil.cc)
+	void init_order_begin(const AST::AstNode *mod);
+	void init_order_end();
 	extern AST::AstNode *current_always, *current_top_block, *current_block, *current_block_child;
 	extern RTLIL::Module *current_module;
 	extern bool current_always_clocked;

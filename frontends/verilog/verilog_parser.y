@@ -509,8 +509,21 @@
 						hit->children[0]->str.c_str() + 1, task->str.c_str() + 1);
 		}
 
+		// a delay in an initial block, or in a task one may call: what
+		// follows it does not run at time 0 (genrtlil then does not take
+		// the time-0 value of a variable an always block writes)
+		static void mark_delayed_block(ParseState *extra, const frontend_verilog_yy::parser::location_type& loc)
+		{
+			for (auto it = extra->ast_stack.rbegin(); it != extra->ast_stack.rend(); ++it)
+				if ((*it)->type == AST_INITIAL || (*it)->type == AST_TASK) {
+					(*it)->set_attribute(ID(sv_delay), AstNode::mkconst_int(loc, 1, false));
+					return;
+				}
+		}
+
 		static void note_dropped_delay(ParseState *extra, const frontend_verilog_yy::parser::location_type& loc)
 		{
+			mark_delayed_block(extra, loc);
 			AstNode *mod = extra->current_ast_mod;
 			if (mod == nullptr || mod->type != AST_MODULE)
 				return;
@@ -717,6 +730,7 @@
 			// member defaults initialize each instance (IEEE 1800-2009 7.2.2):
 			// model as an initial block assigning var.member = default
 			auto init = std::make_unique<AstNode>(loc, AST_INITIAL);
+			init->set_attribute(ID(sv_decl_init), AstNode::mkconst_int(loc, 1, false));
 			auto block = std::make_unique<AstNode>(loc, AST_BLOCK);
 			for (auto &def : defs) {
 				auto lhs = std::make_unique<AstNode>(loc, AST_IDENTIFIER);
@@ -1887,9 +1901,11 @@ module_arg_opt_assignment:
 			} else {
 				auto wire = std::make_unique<AstNode>(@$, AST_IDENTIFIER);
 				wire->str = extra->ast_stack.back()->children.back()->str;
-				if (extra->ast_stack.back()->children.back()->is_reg || extra->ast_stack.back()->children.back()->is_logic)
-					extra->ast_stack.back()->children.push_back(std::make_unique<AstNode>(@$, AST_INITIAL, std::make_unique<AstNode>(@$, AST_BLOCK, std::make_unique<AstNode>(@$, AST_ASSIGN_LE, std::move(wire), std::move($2)))));
-				else
+				if (extra->ast_stack.back()->children.back()->is_reg || extra->ast_stack.back()->children.back()->is_logic) {
+					auto init = std::make_unique<AstNode>(@$, AST_INITIAL, std::make_unique<AstNode>(@$, AST_BLOCK, std::make_unique<AstNode>(@$, AST_ASSIGN_LE, std::move(wire), std::move($2))));
+					init->set_attribute(ID(sv_decl_init), AstNode::mkconst_int(@$, 1, false));
+					extra->ast_stack.back()->children.push_back(std::move(init));
+				} else
 					extra->ast_stack.back()->children.push_back(std::make_unique<AstNode>(@$, AST_ASSIGN, std::move(wire), std::move($2)));
 			}
 		} else
@@ -4309,6 +4325,7 @@ enum_var: enum_var_name | enum_var_name TOK_EQ expr {
 			SET_AST_NODE_LOC(block.get(), @1, @3);
 			auto init = std::make_unique<AstNode>(@$, AST_INITIAL, std::move(block));
 			SET_AST_NODE_LOC(init.get(), @1, @3);
+			init->set_attribute(ID(sv_decl_init), AstNode::mkconst_int(@$, 1, false));
 			scope->children.push_back(std::move(init));
 		} else {
 			auto assign = std::make_unique<AstNode>(@$, AST_ASSIGN, std::move(wire), std::move($3));
@@ -4522,6 +4539,7 @@ struct_var_and_opt_assign:
 			SET_AST_NODE_LOC(block.get(), @1, @3);
 			auto init = std::make_unique<AstNode>(@$, AST_INITIAL, std::move(block));
 			SET_AST_NODE_LOC(init.get(), @1, @3);
+			init->set_attribute(ID(sv_decl_init), AstNode::mkconst_int(@$, 1, false));
 			scope->children.push_back(std::move(init));
 		} else {
 			auto assign = std::make_unique<AstNode>(@$, AST_ASSIGN, std::move(wire), std::move($3));
@@ -4708,6 +4726,7 @@ wire_name_and_opt_assign:
 			SET_AST_NODE_LOC(block.get(), @1, @3);
 			auto init = std::make_unique<AstNode>(@$, AST_INITIAL, std::move(block));
 			SET_AST_NODE_LOC(init.get(), @1, @3);
+			init->set_attribute(ID(sv_decl_init), AstNode::mkconst_int(@$, 1, false));
 
 			extra->ast_stack.back()->children.push_back(std::move(init));
 		}
@@ -5697,9 +5716,10 @@ proc_at:
 	};
 
 asgn_delay:
-	delay |
-	TOK_AT TOK_LPAREN timing_events TOK_RPAREN |
-	TOK_REPEAT TOK_LPAREN expr TOK_RPAREN asgn_delay;
+	non_opt_delay { mark_delayed_block(extra, @1); } |
+	%empty |
+	TOK_AT TOK_LPAREN timing_events TOK_RPAREN { mark_delayed_block(extra, @1); } |
+	TOK_REPEAT TOK_LPAREN expr TOK_RPAREN asgn_delay { mark_delayed_block(extra, @1); };
 
 timing_events:
 	timing_event { $$ = std::move($1); } |

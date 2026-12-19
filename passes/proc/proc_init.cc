@@ -209,6 +209,21 @@ struct ProcInitCheckPass : public Pass {
 				memo[b] = k;
 				return k;
 			};
+			// an initial block that leaves a variable as it found it (a
+			// branch not taken) is no source of its value: the driver is
+			// the undriven wire that stands for the value before the block
+			auto unchanged = [&](RTLIL::SigBit d, RTLIL::SigBit var) {
+				for (int hops = 0; d.wire && hops < 100; hops++) {
+					if (d.wire->attributes.count(ID(sv_init_race)))
+						return d.offset == var.offset && !conn_drv.count(d) && !cell_drv.count(d) &&
+								d.wire->get_string_attribute(ID(sv_init_race)) == var.wire->name.str();
+					auto it = conn_drv.find(d);
+					if (it == conn_drv.end() || GetSize(it->second) != 1 || cell_drv.count(d))
+						return false;
+					d = it->second[0];
+				}
+				return false;
+			};
 			for (auto w : marked) {
 				std::string why;
 				const RTLIL::Const &mask = w->attributes.at(ID(sv_init_drv));
@@ -219,7 +234,9 @@ struct ProcInitCheckPass : public Pass {
 					std::vector<RTLIL::SigBit> drv;
 					auto it = conn_drv.find(b);
 					if (it != conn_drv.end())
-						drv = it->second;
+						for (auto d : it->second)
+							if (!unchanged(d, b))
+								drv.push_back(d);
 					if (cell_drv.count(b))
 						drv.push_back(b);   // follow(b) reads the cell
 					if (drv.empty())

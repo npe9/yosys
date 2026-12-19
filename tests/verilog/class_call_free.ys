@@ -32,8 +32,7 @@ endpackage
 import p::*;
 module t(input logic clk);
   logic [1:0] n = 0;
-  // initial-block outputs: no declaration initializer (fe218: two
-  // time-0 sources would be refused)
+  // initial-block outputs
   bit v;
   int u;
   logic [3:0] w = 4'd0;
@@ -86,8 +85,8 @@ logger -check-expected
 design -reset
 
 # an initial-block output actual into a variable with a declaration
-# initializer: two time-0 sources, one free (fe218): refused
-logger -expect warning "Initial block drives `i.v' with 2 time-0 sources" 1
+# initializer: the block's free value replaces the initializer's
+logger -expect log "p_v: disproved \(depth [0-9]+\) \[lowering=[a-z]+,class-free\]" 1
 read_verilog -sv -formal <<EOT
 package p;
   class cdb #(type T=int);
@@ -97,11 +96,14 @@ endpackage
 module i(input logic clk);
   int v = 0;
   initial void'(p::cdb#(int)::get("v", v));
+  p_v: assert property (@(posedge clk) v == 0);
 endmodule
 EOT
 hierarchy -top i
 proc
-select -assert-any A:sv_degraded
+select -assert-none A:sv_degraded
+sva2check
+ic3 -init-zero
 logger -check-expected
 design -reset
 

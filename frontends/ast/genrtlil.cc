@@ -381,6 +381,65 @@ struct AST_INTERNAL::LookaheadRewriter
 	}
 };
 
+// The values of a module's variables at time 0.  An initial block becomes a
+// process whose result drives the variable for good, so a read of the
+// variable's wire sees the last value, also where the block reads it before
+// it writes it (`bit x; initial begin r = x; x = 5; end' gave r = 5, and
+// `int x = 2; initial x = x + 1;' left x at 2).  Such a read takes the value
+// the variable has when the block starts: the one of its declaration, or the
+// default of its type (IEEE 1800-2017 6.8, table 6-7).  A variable that
+// several initial blocks write has no such value (their order is not
+// defined, 4.7): such a read gets an undriven wire (sv_init_race names the
+// variable), and proc refuses what depends on it (sv_degraded).
+namespace {
+	struct InitOrder {
+		dict<RTLIL::SigBit, int> writers;                // initial blocks, not declarations
+		dict<RTLIL::SigBit, RTLIL::SigBit> decl_value;
+		dict<RTLIL::SigBit, RTLIL::Process*> decl_proc;
+		pool<RTLIL::SigBit> always_bits;                 // an always block writes these, too
+	} init_order;
+
+	void collect_init_writes(AstNode *node, pool<RTLIL::SigBit> &bits)
+	{
+		for (auto &child : node->children) {
+			if (!child)
+				continue;
+			if (child->type == AST_ASSIGN_EQ || child->type == AST_ASSIGN_LE) {
+				for (auto bit : child->children[0]->genRTLIL())
+					if (bit.wire)
+						bits.insert(bit);
+			} else if (child->type == AST_BLOCK || child->type == AST_CASE || child->type == AST_COND ||
+					child->type == AST_CONDX || child->type == AST_CONDZ)
+				collect_init_writes(child.get(), bits);
+		}
+	}
+
+	RTLIL::SigBit init_default_value(RTLIL::SigBit bit)
+	{
+		return bit.wire->get_bool_attribute(ID(sv_2state)) ? RTLIL::State::S0 : RTLIL::State::Sx;
+	}
+}
+
+void AST_INTERNAL::init_order_begin(const AstNode *mod)
+{
+	init_order = InitOrder();
+	for (auto bit : ignoreThisSignalsInInitial)
+		init_order.always_bits.insert(bit);
+	for (auto &child : mod->children) {
+		if (child->type != AST_INITIAL || child->get_bool_attribute(ID(sv_decl_init)))
+			continue;
+		pool<RTLIL::SigBit> bits;
+		collect_init_writes(child.get(), bits);
+		for (auto bit : bits)
+			init_order.writers[bit]++;
+	}
+}
+
+void AST_INTERNAL::init_order_end()
+{
+	init_order = InitOrder();
+}
+
 // helper class for converting AST always nodes to RTLIL processes
 struct AST_INTERNAL::ProcessGenerator
 {
@@ -430,6 +489,8 @@ struct AST_INTERNAL::ProcessGenerator
 		for (auto &attr : always->attributes) {
 			if (attr.second->type != AST_CONSTANT)
 				always->input_error("Attribute `%s' with non-constant value!\n", attr.first);
+			if (attr.first.in(ID(sv_decl_init), ID(sv_delay)))
+				continue;
 			proc->attributes[attr.first] = attr.second->asAttrConst();
 		}
 		current_case = &proc->root_case;
@@ -519,7 +580,18 @@ struct AST_INTERNAL::ProcessGenerator
 		}
 
 		// create initial assignments for the temporary signals
-		if ((flag_nolatches || always->get_bool_attribute(ID::nolatches) || current_module->get_bool_attribute(ID::nolatches)) && !found_clocked_sync) {
+		dict<RTLIL::SigBit, RTLIL::SigBit> start_value;
+		if (always->type == AST_INITIAL) {
+			start_value = init_start_values(subst_lvalue_from);
+			RTLIL::SigSpec start = subst_lvalue_from;
+			start.replace(start_value);
+			for (auto &it : start_value)
+				subst_rvalue_map.set(it.first, it.second);
+			addChunkActions(current_case->actions, subst_lvalue_to, start);
+			for (auto &bit : subst_lvalue_to)
+				if (bit.wire != NULL)
+					current_case_assigned_bits.insert(bit);
+		} else if ((flag_nolatches || always->get_bool_attribute(ID::nolatches) || current_module->get_bool_attribute(ID::nolatches)) && !found_clocked_sync) {
 			subst_rvalue_map = subst_lvalue_from.to_sigbit_dict(RTLIL::SigSpec(RTLIL::State::Sx, GetSize(subst_lvalue_from)));
 		} else {
 			addChunkActions(current_case->actions, subst_lvalue_to, subst_lvalue_from);
@@ -557,6 +629,9 @@ struct AST_INTERNAL::ProcessGenerator
 
 		outputSignals = RTLIL::SigSpec(subst_lvalue_from);
 
+		if (always->type == AST_INITIAL)
+			update_init_order(subst_lvalue_from, subst_lvalue_to, start_value);
+
 		// fe218: an initial block's `always' sync rule is a continuous
 		// driver; that is exact only for a value constant at time 0.  The
 		// wires it drives are marked so proc_initcheck can check that
@@ -579,6 +654,95 @@ struct AST_INTERNAL::ProcessGenerator
 					mask.set(b.offset, RTLIL::State::S1);
 					b.wire->attributes[ID(sv_init_drv)] = mask;
 				}
+		}
+	}
+
+	// the values variables have when this initial block starts, for the
+	// reads that would see a later value on the wire
+	dict<RTLIL::SigBit, RTLIL::SigBit> init_start_values(const RTLIL::SigSpec &written)
+	{
+		dict<RTLIL::SigBit, RTLIL::SigBit> values;
+		if (always->get_bool_attribute(ID(sv_decl_init))) {
+			// no initial block has run yet
+			std::function<void(AstNode*)> find_reads = [&](AstNode *node) {
+				if (node->type == AST_IDENTIFIER)
+					if (RTLIL::Wire *wire = current_module->wire(node->str))
+						for (auto bit : RTLIL::SigSpec(wire)) {
+							if (init_order.decl_value.count(bit))
+								values[bit] = init_order.decl_value.at(bit);
+							else if (init_order.writers.count(bit) && !init_order.always_bits.count(bit) &&
+									!wire->attributes.count(ID(sv_class_handle)))
+								values[bit] = init_default_value(bit);
+						}
+				for (auto &child : node->children)
+					if (child)
+						find_reads(child.get());
+			};
+			find_reads(always.get());
+			return values;
+		}
+		bool delayed = always->get_bool_attribute(ID(sv_delay));
+		RTLIL::SigSpec racing;
+		for (auto bit : written) {
+			if (!bit.wire || bit.wire->attributes.count(ID(sv_class_handle)))
+				continue;
+			if (init_order.writers.at(bit, 0) != 1) {
+				racing.append(bit);
+				continue;
+			}
+			// after a delay the always block may have written it
+			if (delayed && init_order.always_bits.count(bit))
+				continue;
+			values[bit] = init_order.decl_value.count(bit) ? init_order.decl_value.at(bit) : init_default_value(bit);
+		}
+		dict<RTLIL::Wire*, RTLIL::Wire*> unknown;
+		for (auto bit : racing) {
+			RTLIL::Wire *&wire = unknown[bit.wire];
+			if (wire == nullptr) {
+				wire = current_module->addWire(stringf("$init_race$%d", autoidx++), bit.wire->width);
+				set_src_attr(wire, always.get());
+				wire->set_string_attribute(ID(sv_init_race), bit.wire->name.str());
+			}
+			subst_rvalue_map.set(bit, RTLIL::SigBit(wire, bit.offset));
+		}
+		return values;
+	}
+
+	// record the values of a declaration initializer; a block that starts
+	// from such a value replaces the initializer as the driver
+	void update_init_order(const RTLIL::SigSpec &written, const RTLIL::SigSpec &temps,
+			const dict<RTLIL::SigBit, RTLIL::SigBit> &start_value)
+	{
+		bool decl_init = always->get_bool_attribute(ID(sv_decl_init));
+		dict<RTLIL::Process*, pool<RTLIL::SigBit>> replaced;
+		bool delayed = always->get_bool_attribute(ID(sv_delay));
+		// a register starts from the declaration's value if the block waits
+		// before it writes
+		for (auto bit : written)
+			if (init_order.decl_proc.count(bit) && (decl_init || start_value.count(bit) ||
+					(init_order.always_bits.count(bit) && !delayed)))
+				replaced[init_order.decl_proc.at(bit)].insert(bit);
+		for (auto &it : replaced)
+			for (auto sync : it.first->syncs)
+				for (auto &action : sync->actions) {
+					RTLIL::SigSpec lhs, rhs;
+					for (int i = 0; i < GetSize(action.first); i++)
+						if (!it.second.count(action.first[i])) {
+							lhs.append(action.first[i]);
+							rhs.append(action.second[i]);
+						}
+					action = RTLIL::SigSig(lhs, rhs);
+				}
+		if (!decl_init)
+			return;
+		dict<RTLIL::SigBit, RTLIL::SigBit> temp_value;
+		if (proc->root_case.switches.empty())
+			for (auto &action : proc->root_case.actions)
+				for (int i = 0; i < GetSize(action.first); i++)
+					temp_value[action.first[i]] = action.second[i];
+		for (int i = 0; i < GetSize(written); i++) {
+			init_order.decl_value[written[i]] = temp_value.at(temps[i], temps[i]);
+			init_order.decl_proc[written[i]] = proc;
 		}
 	}
 

@@ -13409,6 +13409,8 @@ skip_memory_write:;
 			goto replace_fcall_later;
 		auto decl_clone = decl->clone();
 		decl = decl_clone.get(); // sketchy?
+		if (current_always && decl->get_bool_attribute(ID(sv_delay)))
+			current_always->set_attribute(ID(sv_delay), mkconst_int(location, 1, false));
 		decl->replace_result_wire_name_in_function(str, "$result"); // enables recursion
 		{
 			// a wildcard-imported package function was registered under
@@ -15032,14 +15034,19 @@ bool AstNode::mem2reg_as_needed_pass2(pool<AstNode*> &mem2reg_set, AstNode *mod,
 		Const en = children[2]->bitsAsConst();
 		int length = children[3]->asInt(false);
 
+		// in an initial block ($readmem), the writes keep their place among
+		// the block's statements (IEEE 1800-2017 10.4.1)
+		auto in_place = std::make_unique<AstNode>(location, AST_BLOCK);
+
 		if (length != 0)
 		{
-			auto block_owned = std::make_unique<AstNode>(location,
-				AST_INITIAL, std::make_unique<AstNode>(location,
-					AST_BLOCK));
-			auto block = block_owned.get();
-			mod->children.push_back(std::move(block_owned));
-			block = block->children[0].get();
+			AstNode *writes = in_place.get();
+			if (block == nullptr) {
+				auto initial = std::make_unique<AstNode>(location,
+					AST_INITIAL, std::make_unique<AstNode>(location, AST_BLOCK));
+				writes = initial->children[0].get();
+				mod->children.push_back(std::move(initial));
+			}
 
 			int wordsz = GetSize(data) / length;
 
@@ -15077,7 +15084,7 @@ bool AstNode::mem2reg_as_needed_pass2(pool<AstNode*> &mem2reg_set, AstNode *mod,
 						target->str = str;
 						target->id2ast = id2ast;
 						target->was_checked = true;
-						block->children.push_back(std::make_unique<AstNode>(location,
+						writes->children.push_back(std::make_unique<AstNode>(location,
 							AST_ASSIGN_EQ,
 							std::move(target),
 							mkconst_bits(location,
@@ -15089,8 +15096,14 @@ bool AstNode::mem2reg_as_needed_pass2(pool<AstNode*> &mem2reg_set, AstNode *mod,
 			}
 		}
 
-		auto newNode = std::make_unique<AstNode>(location, AST_NONE);
-		newNode->cloneInto(*this);
+		if (block != nullptr) {
+			in_place->cloneInto(*this);
+			fixup_hierarchy_flags(true);
+			block = this;
+		} else {
+			auto newNode = std::make_unique<AstNode>(location, AST_NONE);
+			newNode->cloneInto(*this);
+		}
 		did_something = true;
 	}
 

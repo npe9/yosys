@@ -1,0 +1,77 @@
+# A read in an initial block of a variable the block writes later used to see
+# the last value, since the block's result drives the variable for good. It
+# sees the value at that point of the block now. Every bit of ok is one
+# check; the expected values agree with Verilator -O0 (its optimizer gives y11 the
+# value x11 has after the initial block; Icarus gives 0, too).
+read_verilog -sv initial_read_order.sv
+hierarchy -top initial_read_order
+proc
+# the values are exact: nothing is marked
+select -assert-none A:sv_degraded
+opt_clean; memory -nomap; opt -full; memory_map; opt -full
+sat -verify -prove ok 24'hffffff
+design -reset
+
+# These proved r == 8'h22, x == 2 and v == 2 before. An unknown start value
+# (4-state, no initializer) is free.
+logger -expect log "p_r0: proved" 1
+logger -expect log "p_x3: proved" 1
+logger -expect log "p_u0: disproved" 1
+logger -expect log "p_u1: disproved" 1
+read_verilog -sv -formal <<EOT
+module f(input clk);
+  bit [7:0] a; logic [7:0] r; initial begin r = a; a = 8'h22; end
+  p_r0: assert property (@(posedge clk) r == 0);
+  logic [7:0] x = 2; initial x = x + 1;
+  p_x3: assert property (@(posedge clk) x == 3);
+  logic [7:0] y, u; initial begin u = y; y = 8'h22; end
+  p_u0: assert property (@(posedge clk) u == 0);
+  p_u1: assert property (@(posedge clk) u != 0);
+endmodule
+EOT
+hierarchy -top f
+proc
+select -assert-none A:sv_degraded
+sva2check
+ic3
+logger -check-expected
+design -reset
+
+# A register starts from the block's value, not the declaration's; a block
+# that waits first does not change the value at time 0.
+logger -expect log "p_x: proved" 1
+logger -expect log "p_r: proved" 1
+logger -expect log "p_d: proved" 1
+read_verilog -sv -formal <<EOT
+module g(input clk);
+  logic [7:0] x = 2, r; initial begin r = x; x = 8'h22; end
+  always @(posedge clk) x <= x;
+  p_x: assert property (@(posedge clk) x == 8'h22);
+  p_r: assert property (@(posedge clk) r == 2);
+  logic [7:0] d = 2; initial #100 d = 8'h22;
+  always @(posedge clk) d <= d;
+  p_d: assert property (@(posedge clk) d == 2);
+endmodule
+EOT
+hierarchy -top g
+proc
+select -assert-none A:sv_degraded
+sva2check
+ic3
+logger -check-expected
+design -reset
+
+# Refused: a value that depends on the order of two initial blocks, a
+# register read after a delay (in the block, in a task, in an assignment),
+# and a value kept under a condition that is not constant.
+read_verilog -sv <<EOT
+module r1(output logic [7:0] r); bit [7:0] x; initial x = 1; initial begin r = x; x = x + 1; end endmodule
+module r2(output logic [7:0] r); bit [7:0] x; initial x = 1; initial begin if (x == 1) r = 3; x = x + 1; end endmodule
+module r3(output bit [7:0] y); bit [7:0] x; initial x = 2; initial y = 3; initial begin y = x; x = 7; end endmodule
+module r4(input clk, output logic [7:0] r); logic [7:0] x = 2; initial begin #100 r = x; x = 0; end always @(posedge clk) x <= x + 1; endmodule
+module r5(input clk, output logic [7:0] r); logic [7:0] x = 2; task w; #5; endtask initial begin w; r = x; x = 0; end always @(posedge clk) x <= x + 1; endmodule
+module r6(input clk, output logic [7:0] r, q); logic [7:0] x = 2; initial begin q = #5 1; r = x; x = 0; end always @(posedge clk) x <= x + 1; endmodule
+module r7(input w, output logic [7:0] x = 2); initial if (w) x = 3; endmodule
+EOT
+proc
+select -assert-mod-count 7 A:sv_degraded

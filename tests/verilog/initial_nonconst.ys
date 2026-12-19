@@ -2,7 +2,7 @@
 # process with an `always' sync rule, a continuous driver.  That is exact
 # for a value constant at time 0 only: `int v; initial v = w;' made v
 # follow w forever (`v == w' proved), and two time-0 sources
-# (`int v = 0; initial v = w;', two initial blocks) were two drivers folded
+# (two initial blocks) were two drivers folded
 # to the first (`v == 0' proved).  A variable an always block writes takes
 # the init-rule path, where proc_init skipped a non-constant value with a
 # warning and the variable started from 0 under -init-zero.  Each is now a
@@ -65,20 +65,51 @@ select -assert-any A:sv_degraded
 logger -check-expected
 design -reset
 
-# a declaration initializer and an initial block, one not constant: refused
-logger -expect warning "Initial block drives `[^ ]*v' with 2 time-0 sources" 1
-logger -expect warning "Initial block drives `[^ ]*x' with 2 time-0 sources" 1
+# a declaration initializer and an initial block: the block's value replaces
+# the initializer's, so an input is refused (a free time-0 value is exact: c3)
+logger -expect warning "Initial block drives `[^ ]*v' with a value that is not constant at time 0" 1
 read_verilog -sv -formal <<EOT
 module c(input logic clk, input logic [31:0] w);
   int v = 0;
   initial v = w;
-  int x = 0;
-  initial x = $urandom();
 endmodule
 EOT
 hierarchy -top c
 proc
 select -assert-any A:sv_degraded
+logger -check-expected
+design -reset
+
+# two initial blocks, one not constant: refused
+logger -expect warning "Initial block drives `[^ ]*v' with 2 time-0 sources" 1
+read_verilog -sv -formal <<EOT
+module c2(input logic clk, input logic [31:0] w);
+  int v;
+  initial v = 0;
+  initial v = w;
+endmodule
+EOT
+hierarchy -top c2
+proc
+select -assert-any A:sv_degraded
+logger -check-expected
+design -reset
+
+logger -expect log "p_x: disproved" 1
+logger -expect log "p_s: proved" 1
+read_verilog -sv -formal <<EOT
+module c3(input logic clk);
+  int x = 0;
+  initial x = $urandom();
+  p_x: assert property (@(posedge clk) x == 0);
+  p_s: assert property (@(posedge clk) ##1 $stable(x));
+endmodule
+EOT
+hierarchy -top c3
+proc
+select -assert-none A:sv_degraded
+sva2check
+ic3 -init-zero
 logger -check-expected
 design -reset
 

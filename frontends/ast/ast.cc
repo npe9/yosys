@@ -1427,11 +1427,16 @@ static RTLIL::Module *process_module(RTLIL::Design *design, AstNode *ast, bool d
 
 		ignoreThisSignalsInInitial.sort_and_unify();
 
-		for (size_t i = 0; i < ast->children.size(); i++) {
-			const auto& node = ast->children[i];
-			if (node->type == AST_INITIAL)
-				node->genRTLIL();
-		}
+		// declaration initializers run before every initial block (IEEE
+		// 1800-2017 6.8)
+		init_order_begin(ast);
+		for (bool decl_init : {true, false})
+			for (size_t i = 0; i < ast->children.size(); i++) {
+				const auto& node = ast->children[i];
+				if (node->type == AST_INITIAL && node->get_bool_attribute(ID(sv_decl_init)) == decl_init)
+					node->genRTLIL();
+			}
+		init_order_end();
 
 		ignoreThisSignalsInInitial = RTLIL::SigSpec();
 		current_scope.clear();

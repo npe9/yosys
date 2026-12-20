@@ -37,20 +37,15 @@ ic3
 logger -check-expected
 design -reset
 
-# A register starts from the block's value, not the declaration's; a block
-# that waits first does not change the value at time 0.
+# A register starts from the block's value, not the declaration's.
 logger -expect log "p_x: proved" 1
 logger -expect log "p_r: proved" 1
-logger -expect log "p_d: proved" 1
 read_verilog -sv -formal <<EOT
 module g(input clk);
   logic [7:0] x = 2, r; initial begin r = x; x = 8'h22; end
   always @(posedge clk) x <= x;
   p_x: assert property (@(posedge clk) x == 8'h22);
   p_r: assert property (@(posedge clk) r == 2);
-  logic [7:0] d = 2; initial #100 d = 8'h22;
-  always @(posedge clk) d <= d;
-  p_d: assert property (@(posedge clk) d == 2);
 endmodule
 EOT
 hierarchy -top g
@@ -59,6 +54,16 @@ select -assert-none A:sv_degraded
 sva2check
 ic3
 logger -check-expected
+design -reset
+
+# A block that waits first does not change the value at time 0. The late write
+# is lost, so the module is marked (d is 8'h22 from time 100 on).
+read_verilog -sv <<EOT
+module h(input clk, output logic [7:0] d = 2); initial #100 d = 8'h22; always @(posedge clk) d <= d; endmodule
+EOT
+proc
+select -assert-count 1 w:d a:init=8'd2 %i
+select -assert-mod-count 1 A:sv_degraded
 design -reset
 
 # Refused: a value that depends on the order of two initial blocks, a

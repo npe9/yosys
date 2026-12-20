@@ -147,7 +147,11 @@ struct ProcPass : public Pass {
 			bool any_init_drv = false;
 			for (auto mod : design->selected_modules())
 				for (auto w : mod->wires())
-					if (w->attributes.count(ID(sv_init_drv)))
+					if (w->attributes.count(ID(sv_init_drv)) || w->attributes.count(ID(sv_init_late)))
+						any_init_drv = true;
+			for (auto mod : design->selected_modules())
+				for (auto c : mod->cells())
+					if (c->attributes.count(ID(sv_init_late)) || c->attributes.count(ID(sv_init_block)))
 						any_init_drv = true;
 			if (any_init_drv)
 				Pass::call(design, "proc_initcheck");

@@ -4321,6 +4321,8 @@ static bool plain_function_result(const AstNode *fn, int &width, bool &is_signed
 static int init_mem_block_count;
 static uint32_t init_mem_access_count;
 static const uint32_t INIT_MEM_NBA = ~uint32_t(0);
+// the statement being lowered follows a delay of its initial block
+static bool init_mem_after_delay, init_mem_outer_delay;
 
 static void stamp_init_mem_access(AstNode *node, bool nonblocking)
 {
@@ -4330,6 +4332,11 @@ static void stamp_init_mem_access(AstNode *node, bool nonblocking)
 		current_always->port_id = ++init_mem_block_count;
 	node->port_id = current_always->port_id;
 	node->integer = nonblocking ? INIT_MEM_NBA : ++init_mem_access_count;
+	// proc_initcheck refuses a write that does not happen at time 0
+	if (init_mem_after_delay && node->type == AST_MEMINIT)
+		node->set_attribute(ID(sv_init_late), AstNode::mkconst_int(node->location, 1, false));
+	if (node->type == AST_MEMINIT && current_always->get_bool_attribute(ID(sv_decl_init)))
+		node->set_attribute(ID(sv_decl_init), AstNode::mkconst_int(node->location, 1, false));
 }
 
 // the word a constant memory address selects; false for an address that may
@@ -4349,6 +4356,23 @@ static bool init_mem_const_addr(AstNode *addr, int &word)
 		return false;
 	word = val.as_int();
 	return true;
+}
+
+// Several initial blocks write a memory: their order is not defined (IEEE
+// 1800-2017 4.7). sv_init_block tells proc_initcheck, which knows the
+// constant addresses, data and enables, the block of each write. A declaration
+// initializer runs before every initial block (6.21).
+static void note_init_mem_blocks(const std::vector<AstNode*> &inits, pool<int> &blocks)
+{
+	auto in_block = [](AstNode *init) { return init->port_id != 0 && !init->get_bool_attribute(ID(sv_decl_init)); };
+	for (auto init : inits)
+		if (in_block(init))
+			blocks.insert(init->port_id);
+	if (GetSize(blocks) < 2)
+		return;
+	for (auto init : inits)
+		if (in_block(init))
+			init->set_attribute(ID(sv_init_block), AstNode::mkconst_int(init->location, init->port_id, false));
 }
 
 // Order the accesses that initial blocks make to the memories of a module
@@ -4378,6 +4402,7 @@ static void order_init_mem_accesses(AstNode *mod)
 		std::vector<AstNode*> all;
 		dict<int, std::vector<int>> by_word; // writes of one known word
 		std::vector<int> any_word;
+		pool<int> blocks; // initial blocks that write it
 	};
 	dict<AstNode*, MemInits> mems;
 	for (size_t i = 0; i < slots.size(); i++) {
@@ -4392,6 +4417,9 @@ static void order_init_mem_accesses(AstNode *mod)
 			mi.any_word.push_back(idx);
 		mod->children[slots[i]] = std::move(sorted[i]);
 	}
+
+	for (auto &it : mems)
+		note_init_mem_blocks(it.second.all, it.second.blocks);
 
 	std::vector<AstNode*> reads;
 	std::function<void(AstNode*)> find_reads = [&](AstNode *node) {
@@ -4412,6 +4440,13 @@ static void order_init_mem_accesses(AstNode *mod)
 		MemInits &mi = mems.at(mem);
 		std::vector<int> before;
 		bool overwritten = false;
+
+		// no other initial block writes the memory: the read has one value
+		bool settled = true;
+		for (int block : mi.blocks)
+			settled = settled && block == read->port_id;
+		if (settled)
+			read->set_attribute(ID(sv_init_read), AstNode::mkconst_int(read->location, 1, false));
 
 		// the writes are sorted, so a list is done at the first later block
 		auto scan = [&](const std::vector<int> &list) {
@@ -6495,6 +6530,15 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 		}
 	}
 
+	// the place of a delay in an initial block, for genrtlil
+	if (type == AST_TCALL && str.compare(0, 10, "\\$sv_delay") == 0) {
+		if (str == "\\$sv_delay_nba")
+			init_mem_outer_delay = init_mem_after_delay;
+		init_mem_after_delay = str == "\\$sv_delay_end" ? init_mem_outer_delay : true;
+		recursion_counter--;
+		return false;
+	}
+
 	// deactivate all calls to non-synthesis system tasks
 	// note that $display, $finish, and $stop are used for synthesis-time DRC so they're not in this list
 	if ((type == AST_FCALL || type == AST_TCALL) && (str == "$strobe" || str == "$monitor" || str == "$time" ||
@@ -6866,6 +6910,7 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 		} else {
 			current_always = this;
 			current_always_clocked = false;
+			init_mem_after_delay = init_mem_outer_delay = false;
 
 			if (type == AST_ALWAYS)
 				for (auto& child : children) {

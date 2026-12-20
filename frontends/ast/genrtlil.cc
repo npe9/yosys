@@ -475,6 +475,13 @@ struct AST_INTERNAL::ProcessGenerator
 	// The most recently assigned $print or $check cell \PRIORITY.
 	int last_effect_priority;
 
+	// The delays of an initial block are dropped.  A bit written after one
+	// (late_bits) has the written value from a later time on, not at time 0;
+	// time0_nba has the values of the nonblocking assignments before it.
+	bool after_delay = false, outer_after_delay = false;
+	pool<RTLIL::SigBit> late_bits, early_bits;
+	dict<RTLIL::SigBit, RTLIL::SigBit> time0_nba;
+
 	// Track which signals have been assigned in current_case to avoid unnecessary removeSignalFromCaseTree calls
 	pool<RTLIL::SigBit> current_case_assigned_bits;
 
@@ -632,6 +639,14 @@ struct AST_INTERNAL::ProcessGenerator
 		if (always->type == AST_INITIAL)
 			update_init_order(subst_lvalue_from, subst_lvalue_to, start_value);
 
+		// The variable a for loop declares is not visible outside of the loop,
+		// and the reads in the loop have its value at that point.  The
+		// temporaries of a memory write reach only its $meminit cell, which
+		// has a mark of its own.
+		for (auto bit : late_bits)
+			if (bit.wire->name.str().find("$fordecl_block$") == std::string::npos && bit.wire->name.str().compare(0, 7, "$memwr$") != 0)
+				set_bit_mask(bit, ID(sv_init_late));
+
 		// fe218: an initial block's `always' sync rule is a continuous
 		// driver; that is exact only for a value constant at time 0.  The
 		// wires it drives are marked so proc_initcheck can check that
@@ -646,14 +661,41 @@ struct AST_INTERNAL::ProcessGenerator
 			// one is already a degradation (fe176), so the value written
 			// (`cg_inst = new' under a condition) cannot reach a check.
 			for (auto b : subst_lvalue_from)
-				if (b.wire && !init_bits.count(b) && !b.wire->attributes.count(ID(sv_class_handle))) {
-					RTLIL::Const mask = b.wire->attributes.count(ID(sv_init_drv)) ?
-							b.wire->attributes.at(ID(sv_init_drv)) : RTLIL::Const(RTLIL::State::S0, b.wire->width);
-					if (GetSize(mask) != b.wire->width)
-						mask = RTLIL::Const(RTLIL::State::S0, b.wire->width);
-					mask.set(b.offset, RTLIL::State::S1);
-					b.wire->attributes[ID(sv_init_drv)] = mask;
-				}
+				if (b.wire && !init_bits.count(b) && !b.wire->attributes.count(ID(sv_class_handle)))
+					set_bit_mask(b, ID(sv_init_drv));
+		}
+	}
+
+	// set the bit of a per-bit mask in an attribute of its wire
+	static void set_bit_mask(RTLIL::SigBit bit, RTLIL::IdString attr)
+	{
+		RTLIL::Const mask = bit.wire->attributes.count(attr) ?
+				bit.wire->attributes.at(attr) : RTLIL::Const(RTLIL::State::S0, bit.wire->width);
+		if (GetSize(mask) != bit.wire->width)
+			mask = RTLIL::Const(RTLIL::State::S0, bit.wire->width);
+		mask.set(bit.offset, RTLIL::State::S1);
+		bit.wire->attributes[attr] = mask;
+	}
+
+	// An assignment in an initial block: is it made at time 0?  One after a
+	// delay that writes the value the bit has had since time 0 changes
+	// nothing, unless an always block may have written it in between.
+	void note_init_write(const RTLIL::SigSpec &lhs, const RTLIL::SigSpec &rhs, bool nonblocking)
+	{
+		for (int i = 0; i < GetSize(lhs); i++) {
+			RTLIL::SigBit bit = lhs[i];
+			if (!bit.wire || bit.wire->attributes.count(ID(sv_class_handle)))
+				continue;
+			if (!after_delay) {
+				early_bits.insert(bit);
+				if (nonblocking)
+					time0_nba[bit] = current_case == &proc->root_case ? rhs[i] : RTLIL::SigBit(RTLIL::State::Sm);
+				continue;
+			}
+			RTLIL::SigBit settled = time0_nba.count(bit) ? time0_nba.at(bit) :
+					subst_rvalue_map.stdmap().count(bit) ? subst_rvalue_map.stdmap().at(bit) : RTLIL::SigBit(RTLIL::State::Sm);
+			if (init_order.always_bits.count(bit) || settled != rhs[i])
+				late_bits.insert(bit);
 		}
 	}
 
@@ -720,7 +762,7 @@ struct AST_INTERNAL::ProcessGenerator
 		// before it writes
 		for (auto bit : written)
 			if (init_order.decl_proc.count(bit) && (decl_init || start_value.count(bit) ||
-					(init_order.always_bits.count(bit) && !delayed)))
+					(init_order.always_bits.count(bit) && (!delayed || early_bits.count(bit)))))
 				replaced[init_order.decl_proc.at(bit)].insert(bit);
 		for (auto &it : replaced)
 			for (auto sync : it.first->syncs)
@@ -946,6 +988,9 @@ struct AST_INTERNAL::ProcessGenerator
 
 				lvalue.replace(subst_lvalue_map.stdmap());
 
+				if (always->type == AST_INITIAL)
+					note_init_write(unmapped_lvalue, rvalue, ast->type == AST_ASSIGN_LE);
+
 				if (ast->type == AST_ASSIGN_EQ) {
 					for (int i = 0; i < GetSize(unmapped_lvalue); i++)
 						subst_rvalue_map.set(unmapped_lvalue[i], rvalue[i]);
@@ -1000,6 +1045,7 @@ struct AST_INTERNAL::ProcessGenerator
 
 				RTLIL::CaseRule *default_case = nullptr;
 				RTLIL::CaseRule *last_generated_case = nullptr;
+				bool delay_before = after_delay, delay_in_arm = after_delay;
 				for (auto& child : ast->children)
 				{
 					if (child == ast->children[0])
@@ -1007,6 +1053,7 @@ struct AST_INTERNAL::ProcessGenerator
 					if (child->type != AST_COND && child->type != AST_CONDX && child->type != AST_CONDZ)
 						continue;
 
+					after_delay = delay_before;
 					subst_lvalue_map.save();
 					subst_rvalue_map.save();
 
@@ -1048,7 +1095,9 @@ struct AST_INTERNAL::ProcessGenerator
 
 					subst_lvalue_map.restore();
 					subst_rvalue_map.restore();
+					delay_in_arm = delay_in_arm || after_delay;
 				}
+				after_delay = delay_in_arm;
 
 				if (last_generated_case != nullptr && ast->get_bool_attribute(ID::full_case) && default_case == nullptr) {
 			#if 0
@@ -1109,6 +1158,19 @@ struct AST_INTERNAL::ProcessGenerator
 			break;
 
 		case AST_TCALL:
+			if (ast->str == "\\$sv_delay") {
+				after_delay = true;
+				break;
+			}
+			if (ast->str == "\\$sv_delay_nba") {
+				outer_after_delay = after_delay;
+				after_delay = true;
+				break;
+			}
+			if (ast->str == "\\$sv_delay_end") {
+				after_delay = outer_after_delay;
+				break;
+			}
 			if (ast->str == "$fatal" || ast->str == "$error" || ast->str == "$warning" || ast->str == "$info")
 				break;
 			if (ast->str == "$finish" || ast->str == "$stop") {
@@ -2899,6 +2961,8 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 
 			RTLIL::Cell *cell = current_module->addCell(sstr.str(), ID($memrd));
 			set_src_attr(cell, this);
+			if (get_bool_attribute(ID(sv_init_read)))
+				cell->set_bool_attribute(ID(sv_init_read));
 
 			RTLIL::Wire *wire = current_module->addWire(cell->name.str() + "_DATA", current_module->memories[str]->width);
 			set_src_attr(wire, this);
@@ -2966,6 +3030,10 @@ RTLIL::SigSpec AstNode::genRTLIL(int width_hint, bool sign_hint)
 
 			RTLIL::Cell *cell = current_module->addCell(sstr.str(), ID($meminit_v2));
 			set_src_attr(cell, this);
+			if (get_bool_attribute(ID(sv_init_late)))
+				cell->set_bool_attribute(ID(sv_init_late));
+			if (attributes.count(ID(sv_init_block)))
+				cell->attributes[ID(sv_init_block)] = attributes.at(ID(sv_init_block))->asAttrConst();
 
 			int mem_width, mem_size, addr_bits;
 			id2ast->meminfo(mem_width, mem_size, addr_bits);

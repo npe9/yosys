@@ -521,6 +521,36 @@
 				}
 		}
 
+		// The place of a delay among the statements of an initial block (or of a
+		// task one may call): `$sv_delay', a statement that inlining and loop
+		// unrolling keep in order.  What an initial block writes after it is
+		// not a time-0 value.  `$sv_delay_nba' ... `$sv_delay_end' enclose a
+		// nonblocking assignment with a delay, which blocks nothing.
+		static void save_delay_marker(ParseState *extra, const frontend_verilog_yy::parser::location_type& loc, const char *name)
+		{
+			bool in_block = false;
+			for (auto it = extra->ast_stack.rbegin(); it != extra->ast_stack.rend() && !in_block; ++it) {
+				if ((*it)->type == AST_ALWAYS || (*it)->type == AST_FUNCTION || (*it)->type == AST_MODULE)
+					return;
+				in_block = (*it)->type == AST_INITIAL || (*it)->type == AST_TASK;
+			}
+			if (!in_block)
+				return;
+			auto marker = std::make_unique<AstNode>(loc, AST_TCALL);
+			marker->str = name;
+			for (int i = GetSize(extra->ast_stack) - 1; i >= 0; i--) {
+				AstNode *node = extra->ast_stack[i];
+				if (node->type != AST_BLOCK && node->type != AST_TASK)
+					continue;
+				// in the header of a loop: ahead of the loop
+				auto pos = node->children.end();
+				if (i != GetSize(extra->ast_stack) - 1 && !node->children.empty())
+					--pos;
+				node->children.insert(pos, std::move(marker));
+				return;
+			}
+		}
+
 		static void note_dropped_delay(ParseState *extra, const frontend_verilog_yy::parser::location_type& loc)
 		{
 			mark_delayed_block(extra, loc);
@@ -1524,6 +1554,7 @@
 %type <al_t> attr if_attr case_attr
 %type <ast_t> struct_union
 %type <ast_node_type_t> asgn_binop inc_or_dec_op
+%type <boolean_t> asgn_delay
 %type <ast_t> genvar_identifier port_unpacked
 %type <ch_t> sva_dir
 %type <ast_t> sva_property_spec sva_at_clock sva_clock_opt sva_dis_opt sva_event sva_event_item sva_prop sva_impl sva_live sva_live_op
@@ -5716,10 +5747,10 @@ proc_at:
 	};
 
 asgn_delay:
-	non_opt_delay { mark_delayed_block(extra, @1); } |
-	%empty |
-	TOK_AT TOK_LPAREN timing_events TOK_RPAREN { mark_delayed_block(extra, @1); } |
-	TOK_REPEAT TOK_LPAREN expr TOK_RPAREN asgn_delay { mark_delayed_block(extra, @1); };
+	non_opt_delay { mark_delayed_block(extra, @1); $$ = true; } |
+	%empty { $$ = false; } |
+	TOK_AT TOK_LPAREN timing_events TOK_RPAREN { mark_delayed_block(extra, @1); $$ = true; } |
+	TOK_REPEAT TOK_LPAREN expr TOK_RPAREN asgn_delay { mark_delayed_block(extra, @1); $$ = true; (void)$5; };
 
 timing_events:
 	timing_event { $$ = std::move($1); } |
@@ -5734,6 +5765,8 @@ timing_event:
 
 simple_behavioral_stmt:
 	attr lvalue TOK_EQ asgn_delay expr {
+		if ($4)
+			save_delay_marker(extra, @4, "\\$sv_delay");
 		AstNode* node = extra->saveChild(std::make_unique<AstNode>(@$, AST_ASSIGN_EQ, std::move($2), std::move($5)));
 		SET_AST_NODE_LOC(node, @2, @5);
 		append_attr(node, std::move($1));
@@ -5745,11 +5778,17 @@ simple_behavioral_stmt:
 		extra->addIncOrDecStmt(std::move($1), std::move($4), std::move($3), $2, location_range(@1, @4));
 	} |
 	attr lvalue OP_LE asgn_delay expr {
+		if ($4)
+			save_delay_marker(extra, @4, "\\$sv_delay_nba");
 		AstNode* node = extra->saveChild(std::make_unique<AstNode>(@$, AST_ASSIGN_LE, std::move($2), std::move($5)));
 		SET_AST_NODE_LOC(node, @2, @5);
 		append_attr(node, std::move($1));
+		if ($4)
+			save_delay_marker(extra, @4, "\\$sv_delay_end");
 	} |
 	attr lvalue asgn_binop asgn_delay expr {
+		if ($4)
+			save_delay_marker(extra, @4, "\\$sv_delay");
 		(void)extra->addAsgnBinopStmt(std::move($1), std::move($2), $3, std::move($5));
 	};
 
@@ -6084,7 +6123,7 @@ rvalue_call_stmt:
 // this production creates the obligatory if-else shift/reduce conflict
 behavioral_stmt:
 	defattr | assert | wire_decl | param_decl | localparam_decl | typedef_decl | enum_decl | struct_decl |
-	non_opt_delay behavioral_stmt {
+	non_opt_delay { save_delay_marker(extra, @1, "\\$sv_delay"); } behavioral_stmt {
 		// stock yosys drops statement delays silently and upstream tests
 		// expect no warning; record the site on the module instead, and
 		// `sim` (the one consumer whose result the delay changes) warns

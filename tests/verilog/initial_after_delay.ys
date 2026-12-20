@@ -1,0 +1,138 @@
+# Statement delays are dropped, and the result of an initial block drives its
+# variables for good. A value written after a delay counted as the value at
+# time 0: these proved x == 2 for `x = 1; #10; x = 2;'. A module with such a
+# write is sv_degraded now, so ic3 refuses it. Each module is one form.
+read_verilog -sv <<EOT
+module d1(output logic [7:0] x); initial begin x = 1; #10; x = 2; end endmodule
+module d2(output logic [7:0] x = 1); initial begin #10; x = 2; end endmodule
+module d3(output logic [7:0] x); initial #10 x = 2; endmodule
+module d4(output logic [7:0] x = 1); initial x = #5 2; endmodule
+module d5(output logic [7:0] x = 1); initial x <= #5 2; endmodule
+module d6(output logic [7:0] x = 1); task w; #5; endtask initial begin w; x = 2; end endmodule
+module d7(output logic [7:0] x); task s(input [7:0] v); #5 x = v; endtask initial begin x = 1; s(1); s(2); end endmodule
+module d8(output logic [7:0] x = 0); initial for (int i = 0; i < 3; i++) begin x = i; #5; end endmodule
+module d9(input w, output logic [7:0] x); initial begin x = 1; if (w) #5; x = 2; end endmodule
+module d10(output logic [7:0] x); initial begin x <= 3; x = 1; #5 x = 1; end endmodule
+module d11(output logic [7:0] x); int i; initial begin for (i = 0; i < 3; i = #5 i + 1) ; x = 2; end endmodule
+module d12(output logic [7:0] x = 1); initial begin x += #5 1; end endmodule
+EOT
+proc
+select -assert-mod-count 12 A:sv_degraded
+design -reset
+
+# a register: the late write was lost
+read_verilog -sv <<EOT
+module g1(input clk, output logic [7:0] x = 2); initial #100 x = 8'h22; always @(posedge clk) x <= x; endmodule
+module g2(input clk, output logic [7:0] x); initial begin x = 1; #10; x = 2; end always @(posedge clk) x <= x; endmodule
+module g3(input clk, output logic [7:0] x); initial begin x = 1; #10; x = 1; end always @(posedge clk) x <= x + 1; endmodule
+EOT
+proc
+select -assert-mod-count 3 A:sv_degraded
+design -reset
+
+# a memory, kept and turned into registers
+read_verilog -sv <<EOT
+module m1(input [9:0] a, output [7:0] q); logic [7:0] m[0:1023]; initial begin m[5] = 1; #10; m[5] = 2; end assign q = m[a]; endmodule
+module m2(input [1:0] a, output [7:0] q); (* mem2reg *) logic [7:0] m[0:3]; initial begin m[1] = 1; #10; m[1] = 2; end assign q = m[a]; endmodule
+EOT
+proc
+select -assert-mod-count 2 A:sv_degraded
+design -reset
+
+# Two initial blocks give different values: their order is not defined
+# (IEEE 1800-2017 4.7). This proved x == 2.
+read_verilog -sv <<EOT
+module r1(output logic [7:0] x); initial x = 1; initial x = 2; endmodule
+module r2(input clk, output logic [7:0] x); initial x = 1; initial x = 2; always @(posedge clk) x <= x; endmodule
+module r3(output logic [7:0] x); initial x = 1; initial begin #10; x = 2; end endmodule
+module r4(input [9:0] a, output [7:0] q); logic [7:0] m[0:1023]; initial m[5] = 1; initial m[5] = 2; assign q = m[a]; endmodule
+module r5(input [9:0] a, output [7:0] q); logic [7:0] m[0:1023]; initial for (int i = 0; i < 1024; i++) m[i] = 0; initial m[5] = 2; assign q = m[a]; endmodule
+EOT
+proc
+select -assert-mod-count 5 A:sv_degraded
+design -reset
+
+# Exact, and not marked: writes before the delay, a late write of the value
+# the variable has, blocks that agree or write different bits, a delay in an
+# always block.
+logger -expect log "p_[a-z]*: proved" 11
+read_verilog -sv -formal <<EOT
+module k(input clk);
+  logic [7:0] a; initial begin a = 2; #10; $finish; end
+  p_a: assert property (@(posedge clk) a == 2);
+  logic [7:0] b; initial begin b = 2; #10; b = 2; end
+  p_b: assert property (@(posedge clk) b == 2);
+  logic [7:0] c; initial c = 1; initial c = 1;
+  p_c: assert property (@(posedge clk) c == 1);
+  logic [7:0] d; initial d[3:0] = 1; initial d[7:4] = 1;
+  p_d: assert property (@(posedge clk) d == 8'h11);
+  logic [7:0] e; task s(input [7:0] v); e = v; #5; endtask initial s(2);
+  p_e: assert property (@(posedge clk) e == 2);
+  logic [7:0] f; initial begin f <= 3; #5 f <= 3; end
+  p_f: assert property (@(posedge clk) f == 3);
+  // a register starts from what its block writes before the delay
+  logic [7:0] g = 0; initial begin g = 1; #10; end
+  always @(posedge clk) g <= g;
+  p_g: assert property (@(posedge clk) g == 1);
+  logic [7:0] h = 1; always @(posedge clk) #1 h <= h;
+  p_h: assert property (@(posedge clk) h == 1);
+  logic [7:0] i; initial begin i = 2; for (int k = 0; k < 3; k++) #5; end
+  p_i: assert property (@(posedge clk) i == 2);
+  logic [7:0] j = 0; initial j = 1; always @(posedge clk) j <= j;
+  p_j: assert property (@(posedge clk) j == 1);
+  logic [7:0] l; initial l = 1; initial l = 1; always @(posedge clk) l <= l;
+  p_l: assert property (@(posedge clk) l == 1);
+endmodule
+EOT
+hierarchy -top k
+proc
+select -assert-none A:sv_degraded
+sva2check
+ic3
+logger -check-expected
+design -reset
+
+# The same for a kept memory: a value read in the initial block (constant as
+# long as nothing else writes the memory; it was refused), and two blocks that
+# agree or write different words or bits.
+logger -expect log "q_[a-z]*: proved" 3
+read_verilog -sv -formal <<EOT
+module n(input clk);
+  logic [7:0] m[0:1023], o[0:1023], r;
+  initial begin m[1] = 8'h11; r = m[1]; m[1] = 8'h22; end
+  q_r: assert property (@(posedge clk) r == 8'h11);
+  q_m: assert property (@(posedge clk) m[1] == 8'h22);
+  initial begin o[1] = 1; o[2] = 2; o[3][3:0] = 1; end
+  initial begin o[1] = 1; o[4] = 4; o[3][7:4] = 1; end
+  q_o: assert property (@(posedge clk) o[1] == 1 && o[2] == 2 && o[3] == 8'h11 && o[4] == 4);
+endmodule
+EOT
+hierarchy -top n
+proc
+select -assert-none A:sv_degraded
+memory
+opt -full
+sva2check
+ic3
+logger -check-expected
+design -reset
+
+# not constant: the address is an input, an always block writes the memory, or
+# the order of the write and the read is not defined
+read_verilog -sv <<EOT
+module n1(input [9:0] a, output logic [7:0] r); logic [7:0] m[0:1023]; initial begin m[1] = 1; r = m[a]; end endmodule
+module n2(input clk, input [9:0] a, output logic [7:0] r); (* nomem2reg *) logic [7:0] m[0:1023]; initial begin m[1] = 1; r = m[1]; end always @(posedge clk) m[a] <= 0; endmodule
+module n3(output logic [7:0] r); logic [7:0] m[0:1023]; initial m[1] = 1; initial r = m[1]; endmodule
+EOT
+proc
+select -assert-mod-count 3 A:sv_degraded
+design -reset
+
+# many delays in unrolled loops
+read_verilog -sv <<EOT
+module l(output logic [7:0] x); int i, k; logic e;
+  initial begin x = 1; e = 0; for (i = 0; i < 50; i++) for (k = 0; k < 50; k++) begin #1; if (x == 2) e = 1; #1; end end
+endmodule
+EOT
+proc
+select -assert-mod-count 1 A:sv_degraded

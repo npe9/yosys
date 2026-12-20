@@ -21,13 +21,18 @@
 #include "kernel/sigtools.h"
 #include "kernel/log.h"
 #include "kernel/celltypes.h"
+#include "kernel/consteval.h"
 #include <stdlib.h>
 #include <stdio.h>
 
 USING_YOSYS_NAMESPACE
 PRIVATE_NAMESPACE_BEGIN
 
-void proc_init(RTLIL::Module *mod, SigMap &sigmap, RTLIL::Process *proc)
+// time0 has the values the init rules of the module gave so far: the
+// declaration initializer is dropped for a register an initial block writes,
+// so two values come from two initial blocks, whose order is not defined
+// (IEEE 1800-2017 4.7)
+void proc_init(RTLIL::Module *mod, SigMap &sigmap, RTLIL::Process *proc, dict<RTLIL::SigBit, RTLIL::State> &time0)
 {
 	for (auto &sync : proc->syncs)
 		if (sync->type == RTLIL::SyncType::STi)
@@ -67,9 +72,11 @@ void proc_init(RTLIL::Module *mod, SigMap &sigmap, RTLIL::Process *proc)
 						Const &wireinit = lhs_c.wire->attributes[ID::init];
 						if (GetSize(wireinit) < lhs_c.wire->width)
 							wireinit.resize(lhs_c.wire->width, State::Sx);
-						bool warned_conflict = false;
+						bool warned_conflict = false, race = false;
 						for (int i = 0; i < lhs_c.width; i++) {
 							int index = i + lhs_c.offset;
+							auto t0 = time0.emplace(RTLIL::SigBit(lhs_c.wire, index), value[i]);
+							race = race || t0.first->second != value[i];
 							State initbit = wireinit[index];
 							if (initbit != State::Sx && initbit != value[i]) {
 								// Multiple time-zero sources may disagree,
@@ -88,6 +95,14 @@ void proc_init(RTLIL::Module *mod, SigMap &sigmap, RTLIL::Process *proc)
 							wireinit.set(index, value[i]);
 						}
 						log("  Set init value: %s = %s\n", log_signal(lhs_c.wire), log_signal(wireinit));
+						// (a write after a delay is refused by proc_initcheck)
+						if (race && !lhs_c.wire->attributes.count(ID(sv_init_late))) {
+							log_warning("[sv_degraded] Initial blocks give register `%s.%s' different values at time 0; their order is not defined.\n",
+									log_id(mod), log_id(lhs_c.wire));
+							std::string cur = mod->get_string_attribute(ID(sv_degraded));
+							std::string entry = stringf("initial blocks give %s different values @%s", log_id(lhs_c.wire), proc->get_src_attribute().c_str());
+							mod->set_string_attribute(ID(sv_degraded), cur.empty() ? entry : cur + "; " + entry);
+						}
 					}
 					offset += lhs_c.width;
 				}
@@ -117,8 +132,9 @@ struct ProcInitPass : public Pass {
 
 		for (auto mod : design->all_selected_modules()) {
 			SigMap sigmap(mod);
+			dict<RTLIL::SigBit, RTLIL::State> time0;
 			for (auto proc : mod->selected_processes())
-				proc_init(mod, sigmap, proc);
+				proc_init(mod, sigmap, proc, time0);
 		}
 	}
 } ProcInitPass;
@@ -130,8 +146,11 @@ struct ProcInitPass : public Pass {
 // initializer, another initial block) is a second driver that folding
 // resolves to either one.  After folding, each driver of a marked bit is
 // followed through connections: a single driver must be a constant or a
-// free time-0 constant ($anyconst/$allconst); several drivers must all be
-// constants.  Anything else is a degradation.
+// free time-0 constant ($anyconst/$allconst, a settled memory read);
+// several drivers must all be the same constant (the order of initial blocks
+// is not defined, IEEE 1800-2017 4.7).  Anything else is a degradation, and so is a write after a
+// delay (sv_init_late, a per-bit mask on a wire, a flag on a $meminit cell):
+// the delay is dropped, so the model has the late value at time 0, or never.
 struct ProcInitCheckPass : public Pass {
 	ProcInitCheckPass() : Pass("proc_initcheck", "check initial-block drivers") { }
 	void help() override
@@ -141,7 +160,9 @@ struct ProcInitCheckPass : public Pass {
 		log("\n");
 		log("This pass checks the wires an initial block drives continuously (attribute\n");
 		log("sv_init_drv): each must be driven by a time-0 constant ($anyconst counts when\n");
-		log("it is the only driver).  A wire that is not is marked (* sv_degraded *).\n");
+		log("it is the only driver).  A module with a wire that is not is marked\n");
+		log("(* sv_degraded *), also for a variable or memory that an initial block writes\n");
+		log("after a delay (attribute sv_init_late).\n");
 		log("\n");
 	}
 	void execute(std::vector<std::string> args, RTLIL::Design *design) override
@@ -149,10 +170,68 @@ struct ProcInitCheckPass : public Pass {
 		log_header(design, "Executing PROC_INITCHECK pass (check initial-block drivers).\n");
 		extra_args(args, 1, design);
 		for (auto mod : design->selected_modules()) {
+			auto degrade = [&](const char *name, const std::string &why, const std::string &src) {
+				log_warning("[sv_degraded] Initial block drives `%s.%s' with %s; the model would drive it continuously.\n",
+						log_id(mod), name, why.c_str());
+				std::string cur = mod->get_string_attribute(ID(sv_degraded));
+				std::string entry = stringf("initial-block value of %s (%s) @%s", name, why.c_str(), src.c_str());
+				mod->set_string_attribute(ID(sv_degraded), cur.empty() ? entry : cur + "; " + entry);
+			};
+			const char *late_why = "a value written after a delay, which is dropped";
 			std::vector<RTLIL::Wire*> marked;
-			for (auto w : mod->wires())
+			for (auto w : mod->wires()) {
+				if (w->attributes.count(ID(sv_init_late))) {
+					w->attributes.erase(ID(sv_init_late));
+					w->attributes.erase(ID(sv_init_drv));
+					degrade(log_id(w), late_why, w->get_src_attribute());
+				}
 				if (w->attributes.count(ID(sv_init_drv)))
 					marked.push_back(w);
+			}
+			pool<std::string> late_mems;
+			for (auto c : mod->cells())
+				if (c->attributes.count(ID(sv_init_late))) {
+					c->attributes.erase(ID(sv_init_late));
+					std::string mem = RTLIL::unescape_id(c->getParam(ID::MEMID).decode_string());
+					if (late_mems.insert(mem).second)
+						degrade(mem.c_str(), late_why, c->get_src_attribute());
+				}
+			bool shared_mem = false;
+			for (auto c : mod->cells())
+				shared_mem = shared_mem || c->attributes.count(ID(sv_init_block));
+			if (marked.empty() && !shared_mem)
+				continue;
+
+			ConstEval ce(mod);
+			// Writes of several initial blocks to a memory (sv_init_block):
+			// two may write a bit only with the same constant
+			struct MemInit { int block; RTLIL::Const data, en; };
+			dict<std::pair<std::string, int>, std::vector<MemInit>> init_words;
+			for (auto c : mod->cells()) {
+				if (!c->attributes.count(ID(sv_init_block)))
+					continue;
+				int block = c->attributes.at(ID(sv_init_block)).as_int();
+				c->attributes.erase(ID(sv_init_block));
+				std::string mem = RTLIL::unescape_id(c->getParam(ID::MEMID).decode_string());
+				if (late_mems.count(mem))
+					continue;
+				RTLIL::SigSpec addr = c->getPort(ID::ADDR), en = c->getPort(ID::EN), data = c->getPort(ID::DATA), undef;
+				bool race = !ce.eval(addr, undef) || !addr.is_fully_def() || !ce.eval(en, undef);
+				bool known = ce.eval(data, undef);
+				int width = c->getParam(ID::WIDTH).as_int(), words = c->getParam(ID::WORDS).as_int();
+				for (int w = 0; w < words && !race; w++) {
+					MemInit init = {block, known ? data.extract(w * width, width).as_const() : RTLIL::Const(), en.as_const()};
+					auto &others = init_words[{mem, addr.as_int() + w}];
+					for (auto &other : others)
+						for (int i = 0; i < width && other.block != block; i++)
+							if (init.en[i] != State::S0 && other.en[i] != State::S0 &&
+									(!known || GetSize(other.data) == 0 || init.data[i] != other.data[i]))
+								race = true;
+					others.push_back(init);
+				}
+				if (race && late_mems.insert(mem).second)
+					degrade(mem.c_str(), "a value that depends on the order of two initial blocks, which is not defined", c->get_src_attribute());
+			}
 			if (marked.empty())
 				continue;
 			dict<RTLIL::SigBit, std::vector<RTLIL::SigBit>> conn_drv;
@@ -173,6 +252,15 @@ struct ProcInitCheckPass : public Pass {
 			// OTHER: anything else (an input, an undriven wire, a
 			// register, $anyseq, several drivers)
 			enum Kind { CONST = 0, FREE = 1, OTHER = 2 };
+			// the memories something writes after time 0
+			pool<std::string> written_mems;
+			for (auto c : mod->cells())
+				if (c->type.in(ID($memwr), ID($memwr_v2)))
+					written_mems.insert(c->getParam(ID::MEMID).decode_string());
+			for (auto &proc : mod->processes)
+				for (auto sync : proc.second->syncs)
+					for (auto &wr : sync->mem_write_actions)
+						written_mems.insert(wr.memid.str());
 			CellTypes ct;
 			ct.setup_internals_eval();
 			ct.setup_stdcells_eval();
@@ -193,7 +281,17 @@ struct ProcInitCheckPass : public Pass {
 					RTLIL::Cell *c = ci->second;
 					if (c->type.in(ID($anyconst), ID($allconst)))
 						k = FREE;
-					else if (ct.cell_evaluable(c->type) && (it == conn_drv.end())) {
+					else if (c->type.in(ID($memrd), ID($memrd_v2)) && it == conn_drv.end() &&
+							c->get_bool_attribute(ID(sv_init_read)) && !c->getParam(ID::CLK_ENABLE).as_bool() &&
+							!written_mems.count(c->getParam(ID::MEMID).decode_string())) {
+						// a read in an initial block of a memory that
+						// only $meminit cells of the same block write
+						k = FREE;
+						for (auto &p : c->connections())
+							if (c->input(p.first) && p.first.in(ID::ADDR, ID::EN, ID::ARST, ID::SRST))
+								for (auto ib : p.second)
+									k = std::max(k, follow(ib, depth + 1));
+					} else if (ct.cell_evaluable(c->type) && (it == conn_drv.end())) {
 						k = CONST;
 						for (auto &p : c->connections()) {
 							if (!c->input(p.first))
@@ -254,19 +352,27 @@ struct ProcInitCheckPass : public Pass {
 					int n = GetSize(drv);
 					if (n == 1 && nconst + nfree == 1)
 						continue;
-					if (n > 1 && nconst == n)
+					if (n > 1 && nconst == n) {
+						pool<RTLIL::SigBit> values;
+						for (auto d : drv) {
+							RTLIL::SigSpec value = d, undef;
+							if (d != b && ce.eval(value, undef))
+								values.insert(value[0]);
+							else
+								values.insert(d);
+						}
+						if (GetSize(values) == 1)
+							continue;
+						why = stringf("%d different time-0 values, from initial blocks whose order is not defined", n);
 						continue;
+					}
 					why = n > 1 ? stringf("%d time-0 sources (a declaration initializer or initial blocks), not all constant", n)
 							: std::string("a value that is not constant at time 0");
 				}
 				w->attributes.erase(ID(sv_init_drv));
 				if (why.empty())
 					continue;
-				log_warning("[sv_degraded] Initial block drives `%s.%s' with %s; the model would drive it continuously.\n",
-						log_id(mod), log_id(w), why.c_str());
-				std::string cur = mod->get_string_attribute(ID(sv_degraded));
-				std::string entry = stringf("initial-block value of %s (%s) @%s", log_id(w), why.c_str(), w->get_src_attribute().c_str());
-				mod->set_string_attribute(ID(sv_degraded), cur.empty() ? entry : cur + "; " + entry);
+				degrade(log_id(w), why, w->get_src_attribute());
 			}
 		}
 	}

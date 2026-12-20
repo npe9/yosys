@@ -526,7 +526,29 @@
 		// unrolling keep in order.  What an initial block writes after it is
 		// not a time-0 value.  `$sv_delay_nba' ... `$sv_delay_end' enclose a
 		// nonblocking assignment with a delay, which blocks nothing.
-		static void save_delay_marker(ParseState *extra, const frontend_verilog_yy::parser::location_type& loc, const char *name)
+		// A `$sv_delay' has the value of the delay as its child if it is an
+		// expression of constants and names; simplify folds it.  No time may
+		// pass at a delay with another value (AstNode::delay_kind).
+		static bool is_plain_delay_value(const AstNode *value)
+		{
+			if (value->type == AST_IDENTIFIER)
+				return value->children.empty();
+			if (value->type == AST_CONSTANT)
+				return !value->is_string && !value->attributes.count(ID(sv_time_literal));
+			if (value->type == AST_REALVALUE)
+				return true;
+			if (!value->attributes.empty() || value->children.empty() ||
+					(value->type != AST_POS && value->type != AST_NEG && value->type != AST_ADD && value->type != AST_SUB &&
+					value->type != AST_MUL && value->type != AST_DIV && value->type != AST_MOD && value->type != AST_TERNARY))
+				return false;
+			for (auto &child : value->children)
+				if (!child || !is_plain_delay_value(child.get()))
+					return false;
+			return true;
+		}
+
+		static void save_delay_marker(ParseState *extra, const frontend_verilog_yy::parser::location_type& loc, const char *name,
+				std::unique_ptr<AstNode> value = nullptr)
 		{
 			bool in_block = false;
 			for (auto it = extra->ast_stack.rbegin(); it != extra->ast_stack.rend() && !in_block; ++it) {
@@ -538,6 +560,8 @@
 				return;
 			auto marker = std::make_unique<AstNode>(loc, AST_TCALL);
 			marker->str = name;
+			if (value && is_plain_delay_value(value.get()))
+				marker->children.push_back(std::move(value));
 			for (int i = GetSize(extra->ast_stack) - 1; i >= 0; i--) {
 				AstNode *node = extra->ast_stack[i];
 				if (node->type != AST_BLOCK && node->type != AST_TASK)
@@ -1555,6 +1579,7 @@
 %type <ast_t> struct_union
 %type <ast_node_type_t> asgn_binop inc_or_dec_op
 %type <boolean_t> asgn_delay
+%type <ast_t> non_opt_delay delay_value mintypmax_expr
 %type <ast_t> genvar_identifier port_unpacked
 %type <ch_t> sva_dir
 %type <ast_t> sva_property_spec sva_at_clock sva_clock_opt sva_dis_opt sva_event sva_event_item sva_prop sva_impl sva_live sva_live_op
@@ -2648,22 +2673,41 @@ bind_target_instance:
 		extra->ast_stack.back()->children.push_back(std::move(node));
 	};
 
+// (the value is null if it is not one expression)
 mintypmax_expr:
-	expr { } |
-	expr TOK_COL expr TOK_COL expr { };
+	expr { $$ = std::move($1); } |
+	expr TOK_COL expr TOK_COL expr { $$ = nullptr; (void)$1; (void)$3; (void)$5; };
 
+delay_value:
+	TOK_ID {
+		$$ = std::make_unique<AstNode>(@$, AST_IDENTIFIER);
+		$$->str = std::move(*$1);
+	} |
+	TOK_CONSTVAL {
+		ConstParser p{@1};
+		$$ = p.const2ast(*$1, 0, false);
+	} |
+	TOK_REALVAL {
+		std::string digits;
+		for (char c : *$1)
+			if (c != '_')
+				digits += c;
+		$$ = std::make_unique<AstNode>(@$, AST_REALVALUE);
+		$$->realvalue = strtod(digits.c_str(), nullptr);
+	};
+
+// The value, null if it is not known here: a time literal may round to zero in
+// the time precision, which is not kept.
 non_opt_delay:
-	TOK_HASH TOK_ID { } |
-	TOK_HASH TOK_CONSTVAL { } |
-	TOK_HASH TOK_REALVAL { } |
+	TOK_HASH delay_value { $$ = std::move($2); } |
 	// our `expr` doesn't have time_scale, so we need the parenthesized variant
-	TOK_HASH TOK_TIME_SCALE |
-	TOK_HASH TOK_LPAREN mintypmax_expr TOK_RPAREN |
-	TOK_HASH TOK_LPAREN mintypmax_expr TOK_COMMA mintypmax_expr TOK_RPAREN |
-	TOK_HASH TOK_LPAREN mintypmax_expr TOK_COMMA mintypmax_expr TOK_COMMA mintypmax_expr TOK_RPAREN;
+	TOK_HASH TOK_TIME_SCALE { $$ = nullptr; } |
+	TOK_HASH TOK_LPAREN mintypmax_expr TOK_RPAREN { $$ = std::move($3); } |
+	TOK_HASH TOK_LPAREN mintypmax_expr TOK_COMMA mintypmax_expr TOK_RPAREN { $$ = nullptr; (void)$3; (void)$5; } |
+	TOK_HASH TOK_LPAREN mintypmax_expr TOK_COMMA mintypmax_expr TOK_COMMA mintypmax_expr TOK_RPAREN { $$ = nullptr; (void)$3; (void)$5; (void)$7; };
 
 delay:
-	non_opt_delay | %empty;
+	non_opt_delay { (void)$1; } | %empty;
 
 io_wire_type:
 	{ extra->astbuf3 = std::make_unique<AstNode>(@$, AST_WIRE); extra->current_wire_rand = false; extra->current_wire_const = false; extra->current_wire_automatic = false; }
@@ -5747,7 +5791,7 @@ proc_at:
 	};
 
 asgn_delay:
-	non_opt_delay { mark_delayed_block(extra, @1); $$ = true; } |
+	non_opt_delay { mark_delayed_block(extra, @1); $$ = true; (void)$1; } |
 	%empty { $$ = false; } |
 	TOK_AT TOK_LPAREN timing_events TOK_RPAREN { mark_delayed_block(extra, @1); $$ = true; } |
 	TOK_REPEAT TOK_LPAREN expr TOK_RPAREN asgn_delay { mark_delayed_block(extra, @1); $$ = true; (void)$5; };
@@ -6123,7 +6167,7 @@ rvalue_call_stmt:
 // this production creates the obligatory if-else shift/reduce conflict
 behavioral_stmt:
 	defattr | assert | wire_decl | param_decl | localparam_decl | typedef_decl | enum_decl | struct_decl |
-	non_opt_delay { save_delay_marker(extra, @1, "\\$sv_delay"); } behavioral_stmt {
+	non_opt_delay { save_delay_marker(extra, @1, "\\$sv_delay", std::move($1)); } behavioral_stmt {
 		// stock yosys drops statement delays silently and upstream tests
 		// expect no warning; record the site on the module instead, and
 		// `sim` (the one consumer whose result the delay changes) warns
@@ -7581,6 +7625,8 @@ basic_expr:
 	} |
 	TOK_TIME_SCALE {
 		$$ = AstNode::mkconst_int(@1, 0, false);
+		// the value is not kept (a delay must not take it for #0)
+		$$->set_attribute(ID(sv_time_literal), AstNode::mkconst_int(@1, 1, false));
 	} |
 	scoped_type_name TOK_HASH TOK_LPAREN class_type_args TOK_RPAREN TOK_PACKAGESEP static_method_name {
 		if (!mode->sv)

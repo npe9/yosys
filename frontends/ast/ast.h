@@ -201,6 +201,13 @@ namespace AST
 		int port_id, range_left, range_right;
 		uint32_t integer;
 		double realvalue;
+
+		// How a `$sv_delay' statement advances time (IEEE 1800-2017 4.4.2):
+		// a zero delay waits for the inactive region, which is before the
+		// nonblocking assignments of the time step; a positive one for a
+		// later time step.  UNKNOWN_DELAY: a value that may be zero.
+		enum DelayKind { ZERO_DELAY, UNKNOWN_DELAY, POSITIVE_DELAY };
+		DelayKind delay_kind();
 		// set for IDs typed to an enumeration, not used
 		bool is_enum;
 

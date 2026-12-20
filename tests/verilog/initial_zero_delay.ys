@@ -1,0 +1,116 @@
+# `#0' waits for the inactive region, which is before the nonblocking
+# assignments of the time step take effect (IEEE 1800-2017 4.4.2). ic3 proved
+# x == 1 for `initial x <= 1; initial begin #0; assert (x == 1); end', where x
+# is still 0. A check after a delay that may be zero and that depends on such an
+# assignment makes the module sv_degraded now. Each module is one form.
+logger -expect warning "runs after a delay that may be zero" 25
+read_verilog -sv -formal <<EOT
+module z1; bit [7:0] x; initial x <= 1; initial begin #0; assert (x == 1); end endmodule
+module z2; bit [7:0] x; initial x <= 1; initial begin #(0); assert (x == 1); end endmodule
+module z3; parameter P = 0; bit [7:0] x; initial x <= 1; initial begin #P; assert (x == 1); end endmodule
+module z4; localparam P = 3; bit [7:0] x; initial x <= 1; initial begin #(P*2-6); assert (x == 1); end endmodule
+module z5; bit [7:0] x; initial x <= 1; initial begin #0.0; assert (x == 1); end endmodule
+module z6; bit [7:0] x; initial x <= 1; initial begin #0; #0; assert (x == 1); end endmodule
+module z7; bit [7:0] x; initial x <= 1; initial #0 assert (x == 1); endmodule
+module z8; bit [7:0] x; initial x <= 1; initial begin #0; if (x == 0) assert (0); end endmodule
+module z9; bit [7:0] x; task d; #0; endtask initial x <= 1; initial begin d; assert (x == 1); end endmodule
+module z10; bit [7:0] x; initial x <= 1; initial begin repeat (2) #0; assert (x == 1); end endmodule
+module z11; bit [7:0] x; initial begin x = 2; x <= 1; end initial begin #0; assert (x == 1); end endmodule
+module z12; bit [7:0] x; initial x <= 1; initial begin #0; assume (x == 0); end endmodule
+module z13(input clk); bit [7:0] x; always @(posedge clk) x <= x; initial x <= 1; initial begin #0; assert (x == 1); end endmodule
+module z14; bit [7:0] x; initial begin x = 2; x <= 0; end initial begin #0; assert (x == 0); end endmodule
+// through a net and combinational logic, also of a variable the block wrote
+module n1; bit [7:0] x; wire [7:0] n = x; initial x <= 1; initial begin #0; assert (n == 1); end endmodule
+module n2; bit [7:0] x, n; always_comb n = x + 1; initial x <= 1; initial begin #0; assert (n == 2); end endmodule
+module n3; bit [7:0] x; wire [7:0] n = x; initial begin x <= 1; #0; assert (n == 1); end endmodule
+module n4; bit [7:0] x, n; always @* n <= x; initial x = 1; initial begin #0; assert (n == 1); end endmodule
+// the value may be zero: a variable, a time literal and a fraction (which round
+// to the time precision)
+module u1(input [3:0] w); bit [7:0] x; initial x <= 1; initial begin #w; assert (x == 1); end endmodule
+module u2; bit [7:0] x; initial x <= 1; initial begin #1ps; assert (x == 1); end endmodule
+module u3; bit [7:0] x; initial x <= 1; initial begin #(5ns); assert (x == 1); end endmodule
+module u4; bit [7:0] x; initial x <= 1; initial begin #0.4; assert (x == 1); end endmodule
+// only one branch has a positive delay; a block's own assignment
+module u5(input w); bit [7:0] x; initial x <= 1; initial begin if (w) #5; else #0; assert (x == 1); end endmodule
+module u6(input w); bit [7:0] x; initial begin x <= 1; #w; assert (x == 0); end endmodule
+module u7(input w); bit [7:0] x; initial begin x <= 1; if (w) #5; else #0; assert (x == 0); end endmodule
+EOT
+proc
+select -assert-mod-count 25 A:sv_degraded
+select -assert-none a:sv_init_nba
+logger -check-expected
+design -reset
+
+# a memory, as registers and kept; a block's own assignment after a later delay
+read_verilog -sv -formal <<EOT
+module m1; (* mem2reg *) bit [7:0] m[0:3]; initial m[0] <= 1; initial begin #0; assert (m[0] == 1); end endmodule
+module m2; bit [7:0] m[0:1023]; initial m[0] <= 1; initial begin #0; assert (m[0] == 1); end endmodule
+module m3; bit [7:0] m[0:1023]; initial begin m[0] <= 1; #5; assert (m[0] == 0); end endmodule
+EOT
+proc
+select -assert-mod-count 3 A:sv_degraded
+design -reset
+
+# flatten before proc, and a parameter that only one instance sets to 0
+read_verilog -sv -formal <<EOT
+module s #(parameter D = 5); bit [7:0] x; initial x <= 1; initial begin #D; assert (x == 1); end endmodule
+module t0; s #(0) u(); endmodule
+module t1; s u(); endmodule
+EOT
+design -save s
+hierarchy -top t0
+flatten
+proc
+select -assert-mod-count 1 A:sv_degraded
+design -load s
+hierarchy -top t1
+flatten
+proc
+select -assert-none A:sv_degraded
+design -reset
+
+# Exact: after a positive delay each nonblocking assignment is made; after `#0'
+# the blocking ones of other blocks are, and the own nonblocking ones are not.
+logger -expect log "p_[a-z]*: proved" 13
+read_verilog -sv -formal <<EOT
+module k(input w);
+  parameter P = 5;
+  bit [7:0] a; wire [7:0] an = a; initial a <= 1;
+  initial begin #5; p_a: assert (a == 1); p_b: assert (an == 1); end
+  initial begin #(P*2); p_c: assert (a == 1); end
+  initial begin #1.5; p_d: assert (a == 1); end
+  initial begin #0; #P; p_e: assert (a == 1); end
+  initial begin if (w) #5; else #6; p_f: assert (a == 1); end
+  bit [7:0] b; wire [7:0] bn = b + 1; initial b = 1;
+  initial begin #0; p_g: assert (b == 1); p_h: assert (bn == 2); end
+  bit [7:0] c; initial begin c <= 1; #0; p_i: assert (c == 0); #5; p_j: assert (c == 1); end
+  bit [7:0] d; initial d <= 0; initial begin #0; p_k: assert (d == 0); end
+  bit [7:0] m[0:1023]; initial m[0] <= 1; initial m[1] = 2;
+  initial begin #0; p_l: assert (m[1] == 2); end
+  initial begin #5; p_m: assert (m[0] == 1); end
+endmodule
+EOT
+hierarchy -top k
+proc
+select -assert-none A:sv_degraded
+memory -nomap
+opt -full
+memory_map
+opt -full
+sva2check
+async2sync
+ic3
+logger -check-expected
+design -reset
+
+# the same with the wrong value after `#0' is disproved, not proved
+read_verilog -sv -formal <<EOT
+module t; bit [7:0] c; initial begin c <= 1; #0; p_o: assert (c == 1); end endmodule
+EOT
+proc
+select -assert-none A:sv_degraded
+logger -expect log "p_o: disproved" 1
+sva2check
+async2sync
+ic3
+logger -check-expected

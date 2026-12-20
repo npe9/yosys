@@ -154,17 +154,25 @@ static void mark_degraded(RTLIL::Module *mod, const std::string &entry)
 // (sv_init_wr: the bits some block gives another value than the one before
 // all blocks); else what depends on it is a degradation, and so is a read
 // through nets and combinational logic.
+// A check after a delay that may be zero (sv_init_nba on the cell) runs after
+// the blocking assignments of time 0, so it only must not depend on a
+// nonblocking one (sv_init_nba, a mask on a wire), which takes effect later
+// in the time step (4.4.2).  A $memrd cell with sv_init_nba reads a word with
+// a nonblocking assignment, and may come before or after it.
 static void check_init_order(RTLIL::Module *mod)
 {
 	auto masked = [](const RTLIL::Wire *w, RTLIL::IdString attr, int i) {
 		auto it = w->attributes.find(attr);
 		return it != w->attributes.end() && i < GetSize(it->second) && it->second[i] == State::S1;
 	};
-	pool<RTLIL::SigBit> changed, racing, foreign;
+	pool<RTLIL::SigBit> changed, racing, foreign, nba;
 	for (auto w : mod->wires()) {
 		for (int i = 0; i < w->width; i++)
-			if (masked(w, ID(sv_init_wr), i))
+			if (masked(w, ID(sv_init_wr), i) || masked(w, ID(sv_init_nba), i)) {
 				changed.insert(RTLIL::SigBit(w, i));
+				if (masked(w, ID(sv_init_nba), i))
+					nba.insert(RTLIL::SigBit(w, i));
+			}
 		if (!w->attributes.count(ID(sv_init_race)))
 			continue;
 		for (int i = 0; i < w->width; i++)
@@ -172,14 +180,27 @@ static void check_init_order(RTLIL::Module *mod)
 	}
 	for (auto w : mod->wires()) {
 		w->attributes.erase(ID(sv_init_wr));
+		w->attributes.erase(ID(sv_init_nba));
 		w->attributes.erase(ID(sv_init_foreign));
 	}
-	pool<RTLIL::Cell*> time0_checks;
-	for (auto c : mod->cells())
+	pool<RTLIL::Cell*> time0_checks, nba_checks;
+	for (auto c : mod->cells()) {
+		if (c->attributes.count(ID(sv_init_nba))) {
+			c->attributes.erase(ID(sv_init_nba));
+			if (c->type == ID($check))
+				nba_checks.insert(c);
+			else
+				for (auto &p : c->connections())
+					if (c->output(p.first))
+						for (auto b : p.second)
+							if (b.wire)
+								racing.insert(b);
+		}
 		if (c->attributes.count(ID(sv_init_time0))) {
 			c->attributes.erase(ID(sv_init_time0));
 			time0_checks.insert(c);
 		}
+	}
 	if (changed.empty() && racing.empty())
 		return;
 
@@ -235,7 +256,7 @@ static void check_init_order(RTLIL::Module *mod)
 	for (auto b : foreign)
 		if (after_blocks.count(b))
 			racing.insert(b);
-	pool<RTLIL::SigBit> unordered = reach(racing);
+	pool<RTLIL::SigBit> unordered = reach(racing), after_nba = reach(nba);
 	auto refuse = [&](const std::string &name, const std::string &src) {
 		log_warning("[sv_degraded] Initial block reads a value for `%s.%s' that depends on the order of initial blocks and net updates at time 0, which is not defined.\n",
 				log_id(mod), name.c_str());
@@ -262,6 +283,12 @@ static void check_init_order(RTLIL::Module *mod)
 	};
 	for (auto c : mod->cells()) {
 		bool is_check = c->type == ID($check);
+		if (nba_checks.count(c) && uses(c, after_nba)) {
+			log_warning("[sv_degraded] Assertion `%s.%s' in an initial block runs after a delay that may be zero and reads a variable with a nonblocking assignment at time 0, which takes effect later.\n",
+					log_id(mod), log_id(c));
+			mark_degraded(mod, stringf("value of a nonblocking assignment at time 0 read after a delay that may be zero for %s @%s", log_id(c), c->get_src_attribute().c_str()));
+			continue;
+		}
 		if ((is_check && uses(c, unordered)) ||
 				((time0_checks.count(c) || (c->type.in(ID($meminit), ID($meminit_v2)) && !c->attributes.count(ID(sv_init_late)))) &&
 				uses(c, after_blocks)))

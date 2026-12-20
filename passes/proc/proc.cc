@@ -146,9 +146,9 @@ struct ProcPass : public Pass {
 			bool any_order = false;
 			for (auto mod : design->selected_modules()) {
 				for (auto w : mod->wires())
-					any_order = any_order || w->attributes.count(ID(sv_init_wr)) || w->attributes.count(ID(sv_init_race));
+					any_order = any_order || w->attributes.count(ID(sv_init_wr)) || w->attributes.count(ID(sv_init_nba)) || w->attributes.count(ID(sv_init_race));
 				for (auto c : mod->cells())
-					any_order = any_order || c->attributes.count(ID(sv_init_time0));
+					any_order = any_order || c->attributes.count(ID(sv_init_time0)) || c->attributes.count(ID(sv_init_nba));
 			}
 			if (any_order)
 				Pass::call(design, "proc_initcheck -order");

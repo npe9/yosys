@@ -1407,6 +1407,7 @@ static RTLIL::Module *process_module(RTLIL::Design *design, AstNode *ast, bool d
 		}
 
 		ignoreThisSignalsInInitial = RTLIL::SigSpec();
+		init_order_end();
 
 		for (auto &attr : ast->attributes) {
 			log_assert((bool)attr.second.get());

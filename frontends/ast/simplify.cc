@@ -4324,6 +4324,36 @@ static const uint32_t INIT_MEM_NBA = ~uint32_t(0);
 // the statement being lowered follows a delay of its initial block
 static bool init_mem_after_delay, init_mem_outer_delay;
 
+AstNode::DelayKind AstNode::delay_kind()
+{
+	if (children.size() != 1)
+		return UNKNOWN_DELAY;
+	AstNode *value = children[0].get();
+	// (a fraction may round to zero in the time precision)
+	if (value->type == AST_REALVALUE)
+		return value->realvalue == 0 ? ZERO_DELAY : value->realvalue >= 1 ? POSITIVE_DELAY : UNKNOWN_DELAY;
+	if (value->type != AST_CONSTANT || !value->bitsAsConst().is_fully_def())
+		return UNKNOWN_DELAY;
+	return value->bitsAsConst().is_fully_zero() ? ZERO_DELAY : POSITIVE_DELAY;
+}
+
+// the names in the value of a delay are all parameters with a known value
+// (another name must not be an error here: the value of a delay is not used)
+static bool is_const_delay_value(const AstNode *value)
+{
+	if (value->type == AST_IDENTIFIER) {
+		auto it = current_scope.find(value->str);
+		if (it == current_scope.end() || (it->second->type != AST_PARAMETER && it->second->type != AST_LOCALPARAM) ||
+				it->second->children.empty())
+			return false;
+		return it->second->children[0]->type == AST_CONSTANT || it->second->children[0]->type == AST_REALVALUE;
+	}
+	for (auto &child : value->children)
+		if (!is_const_delay_value(child.get()))
+			return false;
+	return true;
+}
+
 static void stamp_init_mem_access(AstNode *node, bool nonblocking)
 {
 	if (!current_always || current_always->type != AST_INITIAL)
@@ -4448,6 +4478,15 @@ static void order_init_mem_accesses(AstNode *mod)
 		if (settled)
 			read->set_attribute(ID(sv_init_read), AstNode::mkconst_int(read->location, 1, false));
 
+		// nonblocking assignments to the word: genrtlil knows if the read is
+		// before or after they take effect
+		bool own_nba = false, other_nba = false;
+		auto scan_nba = [&](const std::vector<int> &list) {
+			for (int idx : list)
+				if (mi.all[idx]->port_id != 0 && mi.all[idx]->integer == INIT_MEM_NBA)
+					(mi.all[idx]->port_id == read->port_id ? own_nba : other_nba) = true;
+		};
+
 		// the writes are sorted, so a list is done at the first later block
 		auto scan = [&](const std::vector<int> &list) {
 			for (int idx : list) {
@@ -4462,14 +4501,22 @@ static void order_init_mem_accesses(AstNode *mod)
 		int word;
 		if (init_mem_const_addr(read->children[0].get(), word)) {
 			scan(mi.any_word);
-			if (mi.by_word.count(word))
+			scan_nba(mi.any_word);
+			if (mi.by_word.count(word)) {
 				scan(mi.by_word.at(word));
+				scan_nba(mi.by_word.at(word));
+			}
 			std::sort(before.begin(), before.end());
 		} else {
 			std::vector<int> every(mi.all.size());
 			std::iota(every.begin(), every.end(), 0);
 			scan(every);
+			scan_nba(every);
 		}
+		if (own_nba)
+			read->set_attribute(ID(sv_init_own_nba), AstNode::mkconst_int(read->location, 1, false));
+		if (other_nba)
+			read->set_attribute(ID(sv_init_other_nba), AstNode::mkconst_int(read->location, 1, false));
 		if (!overwritten)
 			continue;
 
@@ -6532,6 +6579,9 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 
 	// the place of a delay in an initial block, for genrtlil
 	if (type == AST_TCALL && str.compare(0, 10, "\\$sv_delay") == 0) {
+		if (children.size() == 1 && children[0]->type != AST_CONSTANT && children[0]->type != AST_REALVALUE &&
+				is_const_delay_value(children[0].get()))
+			while (children[0]->simplify(true, stage, -1, false)) { }
 		if (str == "\\$sv_delay_nba")
 			init_mem_outer_delay = init_mem_after_delay;
 		init_mem_after_delay = str == "\\$sv_delay_end" ? init_mem_outer_delay : true;

@@ -68,7 +68,7 @@ module initial_read_order(output [23:0] ok);
   logic [7:0] x20 = 2, r20;  initial begin if (x20 == 2) r20 = 5; else r20 = 6; x20 = 3; end
   assign ok[20] = r20 == 5 && x20 == 3;
   // another block wrote the variable, this one does not change it
-  int x21; initial x21 = 2; initial if (x20 != x20) x21 = 3;
+  int x21; bit k21 = 0; initial x21 = 2; initial if (k21) x21 = 3;
   assign ok[21] = x21 == 2;
   (* mem2reg *) logic [7:0] m22 [0:3] = '{1, 2, 3, 4}; logic [7:0] r22;
   initial begin r22 = m22[1]; m22[1][7:4] = 5; end

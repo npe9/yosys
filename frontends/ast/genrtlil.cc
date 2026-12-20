@@ -478,9 +478,17 @@ struct AST_INTERNAL::ProcessGenerator
 	// The delays of an initial block are dropped.  A bit written after one
 	// (late_bits) has the written value from a later time on, not at time 0;
 	// time0_nba has the values of the nonblocking assignments before it.
-	bool after_delay = false, outer_after_delay = false;
+	// always_delayed: every path to this place has a delay.
+	bool after_delay = false, outer_after_delay = false, always_delayed = false;
 	pool<RTLIL::SigBit> late_bits, early_bits;
+	// bits that get another value than the one they have before any block runs
+	pool<RTLIL::SigBit> changed_bits;
 	dict<RTLIL::SigBit, RTLIL::SigBit> time0_nba;
+
+	// Variables other initial blocks write and this one reads at time 0, with
+	// the $init_race wires such reads get (connected to the variable;
+	// proc_initcheck -order judges the reads); a read after a delay is defined.
+	dict<RTLIL::SigBit, RTLIL::SigBit> foreign_race;
 
 	// Track which signals have been assigned in current_case to avoid unnecessary removeSignalFromCaseTree calls
 	pool<RTLIL::SigBit> current_case_assigned_bits;
@@ -663,6 +671,11 @@ struct AST_INTERNAL::ProcessGenerator
 			for (auto b : subst_lvalue_from)
 				if (b.wire && !init_bits.count(b) && !b.wire->attributes.count(ID(sv_class_handle)))
 					set_bit_mask(b, ID(sv_init_drv));
+			// what a net gives at time 0 depends on these (proc_initcheck -order)
+			if (!always->get_bool_attribute(ID(sv_decl_init)))
+				for (auto b : changed_bits)
+					if (b.wire->name.str().compare(0, 7, "$memwr$") != 0)   // of a memory write
+						set_bit_mask(b, ID(sv_init_wr));
 		}
 	}
 
@@ -686,6 +699,8 @@ struct AST_INTERNAL::ProcessGenerator
 			RTLIL::SigBit bit = lhs[i];
 			if (!bit.wire || bit.wire->attributes.count(ID(sv_class_handle)))
 				continue;
+			if (rhs[i] != (init_order.decl_value.count(bit) ? init_order.decl_value.at(bit) : init_default_value(bit)))
+				changed_bits.insert(bit);
 			if (!after_delay) {
 				early_bits.insert(bit);
 				if (nonblocking)
@@ -737,6 +752,10 @@ struct AST_INTERNAL::ProcessGenerator
 				continue;
 			values[bit] = init_order.decl_value.count(bit) ? init_order.decl_value.at(bit) : init_default_value(bit);
 		}
+		pool<RTLIL::SigBit> own = written.to_sigbit_pool(), foreign;
+		find_foreign_reads(always.get(), own, foreign);
+		for (auto bit : foreign)
+			racing.append(bit);
 		dict<RTLIL::Wire*, RTLIL::Wire*> unknown;
 		for (auto bit : racing) {
 			RTLIL::Wire *&wire = unknown[bit.wire];
@@ -746,8 +765,49 @@ struct AST_INTERNAL::ProcessGenerator
 				wire->set_string_attribute(ID(sv_init_race), bit.wire->name.str());
 			}
 			subst_rvalue_map.set(bit, RTLIL::SigBit(wire, bit.offset));
+			if (foreign.count(bit)) {
+				foreign_race[bit] = RTLIL::SigBit(wire, bit.offset);
+				set_bit_mask(foreign_race.at(bit), ID(sv_init_foreign));
+				current_module->connect(foreign_race.at(bit), bit);
+			}
 		}
 		return values;
+	}
+
+	// The bits an initial block reads at time 0 and only other initial blocks
+	// write: the read may come before or after the write (IEEE 1800-2017 4.7).
+	// Returns true if a delay that is always taken ends time 0.
+	bool find_foreign_reads(AstNode *node, const pool<RTLIL::SigBit> &own, pool<RTLIL::SigBit> &foreign)
+	{
+		if (node->type == AST_TCALL && node->str == "\\$sv_delay")
+			return true;
+		if (node->type == AST_IDENTIFIER)
+			if (RTLIL::Wire *wire = current_module->wire(node->str)) {
+				// (a range outside of the variable would warn, also in a dead branch)
+				auto inside = [&](int i) { return i >= wire->start_offset && i < wire->start_offset + wire->width; };
+				bool fixed = node->children.size() == 1 && node->children[0]->type == AST_RANGE && node->children[0]->range_valid &&
+						inside(node->children[0]->range_left) && inside(node->children[0]->range_right);
+				if (!wire->attributes.count(ID(sv_class_handle)))
+					for (auto bit : fixed ? node->genRTLIL() : RTLIL::SigSpec(wire))
+						if (bit.wire && init_order.writers.count(bit) && !own.count(bit))
+							foreign.insert(bit);
+			}
+		bool is_assign = node->type == AST_ASSIGN_EQ || node->type == AST_ASSIGN_LE;
+		for (auto &child : node->children) {
+			if (!child)
+				continue;
+			// of the target of an assignment, only an index is read
+			if (is_assign && child == node->children[0] && child->type == AST_IDENTIFIER) {
+				for (auto &index : child->children)
+					if (index)
+						find_foreign_reads(index.get(), own, foreign);
+				continue;
+			}
+			bool delayed = find_foreign_reads(child.get(), own, foreign);
+			if (delayed && (node->type == AST_BLOCK || node->type == AST_INITIAL))
+				return true;
+		}
+		return false;
 	}
 
 	// record the values of a declaration initializer; a block that starts
@@ -1045,7 +1105,7 @@ struct AST_INTERNAL::ProcessGenerator
 
 				RTLIL::CaseRule *default_case = nullptr;
 				RTLIL::CaseRule *last_generated_case = nullptr;
-				bool delay_before = after_delay, delay_in_arm = after_delay;
+				bool delay_before = after_delay, delay_in_arm = after_delay, always_before = always_delayed;
 				for (auto& child : ast->children)
 				{
 					if (child == ast->children[0])
@@ -1096,6 +1156,7 @@ struct AST_INTERNAL::ProcessGenerator
 					subst_lvalue_map.restore();
 					subst_rvalue_map.restore();
 					delay_in_arm = delay_in_arm || after_delay;
+					always_delayed = always_before;
 				}
 				after_delay = delay_in_arm;
 
@@ -1159,7 +1220,9 @@ struct AST_INTERNAL::ProcessGenerator
 
 		case AST_TCALL:
 			if (ast->str == "\\$sv_delay") {
-				after_delay = true;
+				after_delay = always_delayed = true;
+				for (auto &it : foreign_race)
+					subst_rvalue_map.unset(it.first);
 				break;
 			}
 			if (ast->str == "\\$sv_delay_nba") {
@@ -1270,6 +1333,9 @@ struct AST_INTERNAL::ProcessGenerator
 					} else {
 						arg.type = VerilogFmtArg::INTEGER;
 						arg.sig = node->genWidthRTLIL(-1, false, &subst_rvalue_map.stdmap());
+						// a message shows one of the possible values
+						for (auto &it : foreign_race)
+							arg.sig.replace(RTLIL::SigSpec(it.second), RTLIL::SigSpec(it.first));
 						arg.signed_ = is_signed;
 					}
 					args.push_back(arg);
@@ -1344,6 +1410,8 @@ struct AST_INTERNAL::ProcessGenerator
 				cell->setPort(ID::TRG, triggers);
 				cell->setPort(ID::EN, en);
 				cell->setPort(ID::A, check);
+				if (always->type == AST_INITIAL && !always_delayed)
+					cell->set_bool_attribute(ID(sv_init_time0));
 
 				// No message is emitted to ensure Verilog code roundtrips correctly.
 				Fmt fmt;

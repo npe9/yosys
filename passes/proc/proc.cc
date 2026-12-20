@@ -48,6 +48,7 @@ struct ProcPass : public Pass {
 		log("    proc_clean\n");
 		log("    proc_past_init\n");
 		log("    opt_expr -keepdc\n");
+		log("    proc_initcheck -order (before opt_expr, when an initial block writes a wire)\n");
 		log("    proc_initcheck (when an initial block drives a wire)\n");
 		log("\n");
 		log("This replaces the processes in the design with multiplexers,\n");
@@ -139,6 +140,19 @@ struct ProcPass : public Pass {
 		Pass::call(design, "proc_memwr");
 		Pass::call(design, "proc_clean");
 		Pass::call(design, "proc_past_init");
+		// what initial blocks read at time 0: before folding, which hides
+		// that a constant came from another initial block
+		{
+			bool any_order = false;
+			for (auto mod : design->selected_modules()) {
+				for (auto w : mod->wires())
+					any_order = any_order || w->attributes.count(ID(sv_init_wr)) || w->attributes.count(ID(sv_init_race));
+				for (auto c : mod->cells())
+					any_order = any_order || c->attributes.count(ID(sv_init_time0));
+			}
+			if (any_order)
+				Pass::call(design, "proc_initcheck -order");
+		}
 		if (!noopt)
 			Pass::call(design, "opt_expr -keepdc");
 		// fe218: initial-block drivers, checked after folding (only run

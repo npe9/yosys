@@ -139,6 +139,136 @@ struct ProcInitPass : public Pass {
 	}
 } ProcInitPass;
 
+static void mark_degraded(RTLIL::Module *mod, const std::string &entry)
+{
+	std::string cur = mod->get_string_attribute(ID(sv_degraded));
+	mod->set_string_attribute(ID(sv_degraded), cur.empty() ? entry : cur + "; " + entry);
+}
+
+// What an initial block reads at time 0 must not depend on another initial
+// block, whose order is not defined (IEEE 1800-2017 4.7), nor on when a
+// net follows a variable (4.9.1).  The frontend gives a direct read of a
+// variable another block writes a wire of its own (sv_init_race,
+// sv_init_foreign) that is connected to the variable: the model has the value
+// after all blocks, one of the possible orders.  It is exact if no block changes the variable
+// (sv_init_wr: the bits some block gives another value than the one before
+// all blocks); else what depends on it is a degradation, and so is a read
+// through nets and combinational logic.
+static void check_init_order(RTLIL::Module *mod)
+{
+	auto masked = [](const RTLIL::Wire *w, RTLIL::IdString attr, int i) {
+		auto it = w->attributes.find(attr);
+		return it != w->attributes.end() && i < GetSize(it->second) && it->second[i] == State::S1;
+	};
+	pool<RTLIL::SigBit> changed, racing, foreign;
+	for (auto w : mod->wires()) {
+		for (int i = 0; i < w->width; i++)
+			if (masked(w, ID(sv_init_wr), i))
+				changed.insert(RTLIL::SigBit(w, i));
+		if (!w->attributes.count(ID(sv_init_race)))
+			continue;
+		for (int i = 0; i < w->width; i++)
+			(masked(w, ID(sv_init_foreign), i) ? foreign : racing).insert(RTLIL::SigBit(w, i));
+	}
+	for (auto w : mod->wires()) {
+		w->attributes.erase(ID(sv_init_wr));
+		w->attributes.erase(ID(sv_init_foreign));
+	}
+	pool<RTLIL::Cell*> time0_checks;
+	for (auto c : mod->cells())
+		if (c->attributes.count(ID(sv_init_time0))) {
+			c->attributes.erase(ID(sv_init_time0));
+			time0_checks.insert(c);
+		}
+	if (changed.empty() && racing.empty())
+		return;
+
+	// follow the values forward through connections and combinational cells
+	CellTypes ct;
+	ct.setup_internals_eval();
+	ct.setup_stdcells_eval();
+	dict<RTLIL::SigBit, std::vector<RTLIL::SigBit>> loads, drivers;
+	for (auto &conn : mod->connections())
+		for (int i = 0; i < GetSize(conn.first); i++)
+			if (conn.first[i].wire && conn.second[i].wire) {
+				loads[conn.second[i]].push_back(conn.first[i]);
+				drivers[conn.first[i]].push_back(conn.second[i]);
+			}
+	dict<RTLIL::SigBit, std::vector<RTLIL::Cell*>> load_cells;
+	for (auto c : mod->cells())
+		if (ct.cell_evaluable(c->type))
+			for (auto &p : c->connections())
+				if (c->input(p.first))
+					for (auto b : p.second)
+						if (b.wire)
+							load_cells[b].push_back(c);
+	// the value: the bits that depend on one of the start bits
+	auto reach = [&](const pool<RTLIL::SigBit> &from) {
+		pool<RTLIL::SigBit> seen;
+		pool<RTLIL::Cell*> seen_cells;
+		std::vector<RTLIL::SigBit> todo(from.begin(), from.end());
+		auto visit = [&](RTLIL::SigBit b) {
+			if (b.wire && seen.insert(b).second)
+				todo.push_back(b);
+		};
+		for (auto b : from)
+			seen.insert(b);
+		while (!todo.empty()) {
+			RTLIL::SigBit b = todo.back();
+			todo.pop_back();
+			auto it = loads.find(b);
+			if (it != loads.end())
+				for (auto l : it->second)
+					visit(l);
+			auto ci = load_cells.find(b);
+			if (ci != load_cells.end())
+				for (auto c : ci->second)
+					if (seen_cells.insert(c).second)
+						for (auto &p : c->connections())
+							if (c->output(p.first))
+								for (auto o : p.second)
+									visit(o);
+		}
+		return seen;
+	};
+	pool<RTLIL::SigBit> after_blocks = reach(changed);
+	for (auto b : foreign)
+		if (after_blocks.count(b))
+			racing.insert(b);
+	pool<RTLIL::SigBit> unordered = reach(racing);
+	auto refuse = [&](const std::string &name, const std::string &src) {
+		log_warning("[sv_degraded] Initial block reads a value for `%s.%s' that depends on the order of initial blocks and net updates at time 0, which is not defined.\n",
+				log_id(mod), name.c_str());
+		mark_degraded(mod, stringf("time-0 value read for %s depends on the order of initial blocks @%s", name.c_str(), src.c_str()));
+	};
+	for (auto w : mod->wires()) {
+		if (!w->attributes.count(ID(sv_init_drv)) || w->attributes.count(ID(sv_init_late)))
+			continue;
+		bool hit = false;
+		for (int i = 0; i < w->width && !hit; i++)
+			if (masked(w, ID(sv_init_drv), i) && drivers.count(RTLIL::SigBit(w, i)))
+				for (auto d : drivers.at(RTLIL::SigBit(w, i)))
+					hit = hit || after_blocks.count(d);
+		if (hit)
+			refuse(log_id(w), w->get_src_attribute());
+	}
+	auto uses = [&](RTLIL::Cell *c, const pool<RTLIL::SigBit> &bits) {
+		for (auto &p : c->connections())
+			if (c->input(p.first))
+				for (auto b : p.second)
+					if (b.wire && bits.count(b))
+						return true;
+		return false;
+	};
+	for (auto c : mod->cells()) {
+		bool is_check = c->type == ID($check);
+		if ((is_check && uses(c, unordered)) ||
+				((time0_checks.count(c) || (c->type.in(ID($meminit), ID($meminit_v2)) && !c->attributes.count(ID(sv_init_late)))) &&
+				uses(c, after_blocks)))
+			refuse(is_check ? log_id(c) : RTLIL::unescape_id(c->getParam(ID::MEMID).decode_string()), c->get_src_attribute());
+	}
+}
+
 // fe218: the wires an initial block drives through an `always' sync rule
 // (sv_init_drv, a per-bit mask set by the frontend) are continuous drivers after proc.
 // That is exact for a value constant at time 0 only: `initial v = w;'
@@ -156,7 +286,7 @@ struct ProcInitCheckPass : public Pass {
 	void help() override
 	{
 		log("\n");
-		log("    proc_initcheck [selection]\n");
+		log("    proc_initcheck [-order] [selection]\n");
 		log("\n");
 		log("This pass checks the wires an initial block drives continuously (attribute\n");
 		log("sv_init_drv): each must be driven by a time-0 constant ($anyconst counts when\n");
@@ -164,11 +294,22 @@ struct ProcInitCheckPass : public Pass {
 		log("(* sv_degraded *), also for a variable or memory that an initial block writes\n");
 		log("after a delay (attribute sv_init_late).\n");
 		log("\n");
+		log("    -order\n");
+		log("        check only what initial blocks read at time 0: a value that depends\n");
+		log("        on another initial block makes the module (* sv_degraded *). Run\n");
+		log("        this before constant folding.\n");
+		log("\n");
 	}
 	void execute(std::vector<std::string> args, RTLIL::Design *design) override
 	{
 		log_header(design, "Executing PROC_INITCHECK pass (check initial-block drivers).\n");
-		extra_args(args, 1, design);
+		bool order = args.size() > 1 && args[1] == "-order";
+		extra_args(args, order ? 2 : 1, design);
+		if (order) {
+			for (auto mod : design->selected_modules())
+				check_init_order(mod);
+			return;
+		}
 		for (auto mod : design->selected_modules()) {
 			auto degrade = [&](const char *name, const std::string &why, const std::string &src) {
 				log_warning("[sv_degraded] Initial block drives `%s.%s' with %s; the model would drive it continuously.\n",

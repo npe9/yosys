@@ -1,0 +1,114 @@
+# An initial block reads a variable that another initial block writes: the read
+# may come before or after the write (IEEE 1800-2017 4.7). It saw the written
+# value, so ic3 proved p == 1 for `initial x = 1; initial p = x;'. A module with
+# such a read is sv_degraded now, so ic3 refuses it. Each module is one form.
+read_verilog -sv <<EOT
+module d1(output bit [7:0] p); bit [7:0] x; initial x = 1; initial p = x; endmodule
+module d2(output bit [7:0] p); bit [7:0] x; initial p = x; initial x = 1; endmodule
+module d3(output bit [7:0] p); bit [7:0] x; initial x = 1; initial if (x == 1) p = 3; endmodule
+module d4(output bit [7:0] p); bit [7:0] x; initial x = 1; initial case (x) 1: p = 3; default: p = 4; endcase endmodule
+module d5(output bit [7:0] p); bit [7:0] x; function automatic [7:0] f(); return x; endfunction initial x = 1; initial p = f(); endmodule
+module d6(output bit [7:0] p); bit [7:0] x; task s; p = x; endtask initial x = 1; initial s; endmodule
+module d7(output bit [3:0] p); struct packed {bit [3:0] a, b;} s; initial s.a = 1; initial p = s.a; endmodule
+module d8(output bit [7:0] p); (* mem2reg *) bit [7:0] m[0:3]; initial m[0] = 1; initial p = m[0]; endmodule
+module d9(input [9:0] a, output [7:0] q); bit [7:0] x; logic [7:0] m[0:1023]; initial x = 1; initial m[0] = x; assign q = m[a]; endmodule
+module d10(input [9:0] a, output [7:0] q); bit [7:0] x; logic [7:0] m[0:1023]; initial x = 1; initial m[x] = 5; assign q = m[a]; endmodule
+module d11(input clk, output bit [7:0] p); bit [7:0] x; initial x = 1; initial p = x; always @(posedge clk) p <= p; endmodule
+EOT
+proc
+select -assert-mod-count 11 A:sv_degraded
+design -reset
+
+# The read goes through a net or combinational logic, which follows the
+# variable at some later point of time 0. Folding must not hide it (n2).
+read_verilog -sv <<EOT
+module n1(output bit [7:0] p); bit [7:0] x; wire [7:0] w = x; initial x = 1; initial p = w; endmodule
+module n2(output bit [7:0] p); bit [7:0] x; wire [7:0] w = x + 1; initial x = 1; initial p = w; endmodule
+module n3(output bit [7:0] p); bit [7:0] x, w; always_comb w = x; initial x = 1; initial p = w; endmodule
+module n4(output bit [7:0] p); bit [7:0] x; wire [7:0] w = x; initial begin x = 1; p = w; end endmodule
+module n5(input [9:0] a, output [7:0] q); bit [7:0] x; wire [7:0] w = x; logic [7:0] m[0:1023]; initial x = 1; initial m[0] = w; assign q = m[a]; endmodule
+module n6(output bit [7:0] p = w); bit [7:0] x; wire [7:0] w = x; initial x = 1; endmodule
+EOT
+proc
+select -assert-mod-count 6 A:sv_degraded
+design -reset
+
+# an assertion in an initial block: its condition, its guard, through a net,
+# and after a delay that only one branch takes
+read_verilog -sv -formal <<EOT
+module a1; bit [7:0] x; initial x = 1; initial assert (x == 1); endmodule
+module a2; bit [7:0] x; initial x = 1; initial if (x == 0) assert (0); endmodule
+module a3; bit [7:0] x; wire [7:0] w = x; initial x = 1; initial assert (w == 1); endmodule
+module a4(input w); bit [7:0] x; initial x = 1; initial begin if (w) #5; assert (x == 1); end endmodule
+module a5; bit [7:0] x; initial x = 1; initial assume (x == 0); endmodule
+module a6(input w); bit [7:0] x; wire [7:0] n = x; initial x = 1; initial begin if (w) #5; assert (n == 1); end endmodule
+EOT
+proc
+select -assert-mod-count 6 A:sv_degraded
+design -reset
+
+# flatten before proc: the variable is u.x then, not the x of the top module
+read_verilog -sv <<EOT
+module s(output bit [7:0] p); bit [7:0] x; initial x = 1; initial p = x; endmodule
+module t(output ok); wire [7:0] x = 5; wire [7:0] p; s u(p); assign ok = p == 1; endmodule
+EOT
+hierarchy -top t
+flatten
+proc
+select -assert-mod-count 1 A:sv_degraded
+opt -full
+sat -verify -prove ok 1
+design -reset
+
+# Exact, and not marked: a value of the declaration, a block's own value, a
+# variable no block changes, a read after a delay, logic that is no initial
+# block.
+logger -expect log "p_[a-z]*: proved" 9
+read_verilog -sv -formal <<EOT
+module k(input clk);
+  bit [7:0] a = 1, ap; initial ap = a;
+  p_a: assert property (@(posedge clk) ap == 1);
+  bit [7:0] b, bp, b2; initial begin b = 1; bp = b; end initial b2 = 2;
+  p_b: assert property (@(posedge clk) bp == 1 && b2 == 2);
+  bit [7:0] c, cp; initial c = 0; initial cp = c;
+  p_c: assert property (@(posedge clk) cp == 0);
+  logic [7:0] d = 3, dp; initial dp = d; initial d = 3;
+  p_d: assert property (@(posedge clk) dp == 3);
+  bit [7:0] e, ep; wire [7:0] ew = e; initial e = 0; initial ep = ew;
+  p_e: assert property (@(posedge clk) ep == 0);
+  bit [7:0] f; wire [7:0] fw = f; initial f = 1;
+  initial begin #5; p_f: assert (f == 1); p_g: assert (fw == 1); end
+  bit [7:0] h, hc; initial h = 1; always_comb hc = h + 1;
+  always_comb p_h: assert (hc == 2);
+  bit [7:0] i; initial begin i = 1; p_i: assert (i == 1); end
+endmodule
+EOT
+hierarchy -top k
+proc
+select -assert-none A:sv_degraded
+sva2check
+async2sync
+ic3
+logger -check-expected
+design -reset
+
+# a message may show either value; it does not make the module degraded
+read_verilog -sv <<EOT
+module m; bit [7:0] x; initial x = 1; initial $display("%d", x); endmodule
+EOT
+proc
+select -assert-none A:sv_degraded
+design -reset
+
+# The model keeps the value after all blocks, one of the possible orders: a
+# memory initialized with it still elaborates, and x is 1 in q.
+read_verilog -sv <<EOT
+module o(output ok); bit [7:0] x, q; logic [7:0] m[0:1023]; initial x = 1; initial q = x; initial m[0] = x; assign ok = q == 1 && m[0] == 1; endmodule
+EOT
+proc
+select -assert-mod-count 1 A:sv_degraded
+memory -nomap
+opt -full
+memory_map
+opt -full
+sat -verify -prove ok 1

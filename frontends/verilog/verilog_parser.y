@@ -521,6 +521,23 @@
 				}
 		}
 
+		// An automatic variable of a procedural block gets the value of its
+		// declaration each time the block is entered (IEEE 1800-2017 6.21),
+		// so this is an assignment there; a static one gets it once, before
+		// time 0.  (In a function or task body simplify does this for both.)
+		static bool save_automatic_init(ParseState *extra, const frontend_verilog_yy::parser::location_type& loc,
+				std::unique_ptr<AstNode> &target, std::unique_ptr<AstNode> &value)
+		{
+			AstNode *scope = extra->ast_stack.back();
+			// (a user may write the attribute nosync on a static variable)
+			if (scope->type != AST_BLOCK || !extra->current_wire_automatic || !scope->children.back()->get_bool_attribute(ID::nosync))
+				return false;
+			auto assign = std::make_unique<AstNode>(loc, AST_ASSIGN_EQ, std::move(target), std::move(value));
+			SET_AST_NODE_LOC(assign.get(), loc, loc);
+			scope->children.push_back(std::move(assign));
+			return true;
+		}
+
 		// The place of a delay among the statements of an initial block (or of a
 		// task one may call): `$sv_delay', a statement that inlining and loop
 		// unrolling keep in order.  What an initial block writes after it is
@@ -4393,7 +4410,9 @@ enum_var: enum_var_name | enum_var_name TOK_EQ expr {
 		auto wire = std::make_unique<AstNode>(@$, AST_IDENTIFIER);
 		wire->str = extra->ast_stack.back()->children.back()->str;
 		AstNode *scope = extra->ast_stack.back();
-		if (scope->type != AST_DESIGN && scope->type != AST_PACKAGE) {
+		if (save_automatic_init(extra, @$, wire, $3)) {
+			// done
+		} else if (scope->type != AST_DESIGN && scope->type != AST_PACKAGE) {
 			auto assign = std::make_unique<AstNode>(@$, AST_ASSIGN_LE, std::move(wire), std::move($3));
 			SET_AST_NODE_LOC(assign.get(), @1, @3);
 			auto block = std::make_unique<AstNode>(@$, AST_BLOCK, std::move(assign));
@@ -4603,7 +4622,9 @@ struct_var_and_opt_assign:
 		auto wire = std::make_unique<AstNode>(@$, AST_IDENTIFIER);
 		wire->str = extra->ast_stack.back()->children.back()->str;
 		AstNode *scope = extra->ast_stack.back();
-		if (scope->type != AST_DESIGN && scope->type != AST_PACKAGE) {
+		if (save_automatic_init(extra, @$, wire, $3)) {
+			// done
+		} else if (scope->type != AST_DESIGN && scope->type != AST_PACKAGE) {
 			// a variable declaration assignment is the variable's initial
 			// value (IEEE 1800-2017 6.8), as for `logic x = v;`; it was a
 			// continuous assign, so the variable read as that constant and
@@ -4793,6 +4814,9 @@ wire_name_and_opt_assign:
 			// dropped: see above
 		} else if (extra->astbuf1->is_input) {
 			extra->astbuf1->attributes[ID::defaultvalue] = std::move($3);
+		}
+		else if (save_automatic_init(extra, @$, wire, $3)) {
+			// done
 		}
 		else if (extra->astbuf1->is_reg || extra->astbuf1->is_logic){
 			auto assign = std::make_unique<AstNode>(@$, AST_ASSIGN_LE, std::move(wire), std::move($3));

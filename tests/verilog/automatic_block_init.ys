@@ -1,0 +1,71 @@
+# An automatic variable declared in a procedural block is initialized each time the
+# block is entered (IEEE 1800-2017 6.21). The initializer was taken for one of
+# a static variable, and the value was lost: the variable read as x, so
+# `initial begin automatic bit [7:0] j = 1; a = j; end' gave a free a, and
+# `always_ff @(posedge clk) begin automatic bit [7:0] j = i; a <= j; end'
+# gave a register without its data input.
+read_verilog -sv automatic_block_init.sv
+design -save read
+hierarchy -top automatic_block_init
+proc
+select -assert-none A:sv_degraded
+opt_clean; memory; opt -full
+sat -verify -prove ok 14'h3fff -tempinduct -maxsteps 10
+design -load read
+
+# the same when the module is flattened before proc
+read_verilog -sv <<EOT
+module top(input clk, input [7:0] i, output [13:0] ok); automatic_block_init u(.*); endmodule
+EOT
+hierarchy -top top
+flatten
+proc
+select -assert-none A:sv_degraded
+opt_clean; memory; opt -full
+sat -verify -prove ok 14'h3fff -tempinduct -maxsteps 10
+design -reset
+
+# synth removed this register
+read_verilog -sv <<EOT
+module s(input clk, input [7:0] i, output logic [7:0] r); always_ff @(posedge clk) begin automatic bit [7:0] j = i; r <= j; end endmodule
+EOT
+synth -top s
+select -assert-count 8 t:$_DFF_P_
+design -reset
+
+# These were disproved (p_a, p_in) or refused (p_c); the negations stay false.
+logger -expect log "p_a: proved" 1
+logger -expect log "p_an: disproved" 1
+logger -expect log "p_in: proved" 1
+logger -expect log "p_c: proved" 1
+logger -expect log "p_cn: disproved" 1
+read_verilog -sv -formal <<EOT
+module f(input clk, input [7:0] i);
+  bit [7:0] a, r, c;
+  initial begin automatic bit [7:0] j = 1; a = j; end
+  p_a: assert property (@(posedge clk) a == 1);
+  p_an: assert property (@(posedge clk) a == 2);
+  always_ff @(posedge clk) begin automatic bit [7:0] j = i; r <= j; end
+  p_in: assert property (@(posedge clk) 1 |=> r == $past(i));
+  always_comb begin automatic bit [7:0] j = i; j = j + 1; c = j; end
+  p_c: assert property (@(posedge clk) c == 8'(i + 1));
+  p_cn: assert property (@(posedge clk) c == i);
+endmodule
+EOT
+hierarchy -top f
+proc
+select -assert-none A:sv_degraded
+sva2check
+ic3
+logger -check-expected
+design -reset
+
+# Refused: the value depends on the order of initial blocks, or is written
+# after a delay.
+read_verilog -sv -formal <<EOT
+module r1; bit [7:0] a, x; initial x = 1; initial begin automatic bit [7:0] j = x; a = j; end endmodule
+module r2; bit [7:0] x; initial x = 1; initial begin automatic bit [7:0] j = x; assert (j == 1); end endmodule
+module r3; bit [7:0] a; initial begin #5; begin automatic bit [7:0] j = 3; a = j; end end endmodule
+EOT
+proc
+select -assert-mod-count 3 A:sv_degraded

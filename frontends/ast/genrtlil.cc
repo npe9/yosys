@@ -775,6 +775,11 @@ struct AST_INTERNAL::ProcessGenerator
 			for (auto &it : time0_nba)
 				if (init_order.writers.at(it.first, 0) == 1)
 					subst_rvalue_map.unset(it.first);
+		// an always block may have written the variable in the meantime
+		// (proc_initcheck refuses a check that depends on it)
+		if (init_order.maybe_later)
+			for (auto bit : init_order.always_bits)
+				subst_rvalue_map.unset(bit);
 	}
 
 	// the values variables have when this initial block starts, for the
@@ -1503,6 +1508,9 @@ struct AST_INTERNAL::ProcessGenerator
 					cell->set_bool_attribute(ID(sv_init_time0));
 				if (init_order.region == InitOrder::NBA_PENDING)
 					cell->set_bool_attribute(ID(sv_init_nba));
+				// time may have passed: the model checks it at time 0
+				if (init_order.region != InitOrder::NO_INITIAL && init_order.maybe_later)
+					cell->set_bool_attribute(ID(sv_init_delayed));
 
 				// No message is emitted to ensure Verilog code roundtrips correctly.
 				Fmt fmt;

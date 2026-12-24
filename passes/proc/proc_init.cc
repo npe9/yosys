@@ -159,6 +159,14 @@ static void mark_degraded(RTLIL::Module *mod, const std::string &entry)
 // nonblocking one (sv_init_nba, a mask on a wire), which takes effect later
 // in the time step (4.4.2).  A $memrd cell with sv_init_nba reads a word with
 // a nonblocking assignment, and may come before or after it.
+// The model has a check after a longer delay (sv_init_delayed) at time 0, too,
+// so it must not depend on what may change after time 0: a register, the
+// output of an instance, a memory with a write port.  An input of the top
+// module has a free value at each time, as in the model, unless an assumption
+// constrains it: then the inputs count, too.  Any other module's input may be
+// driven by the parent's registers once flattened, so it counts.  Before
+// `hierarchy' has chosen the top, a module that no module of the design
+// instantiates is taken for one.
 static void check_init_order(RTLIL::Module *mod)
 {
 	auto masked = [](const RTLIL::Wire *w, RTLIL::IdString attr, int i) {
@@ -183,7 +191,7 @@ static void check_init_order(RTLIL::Module *mod)
 		w->attributes.erase(ID(sv_init_nba));
 		w->attributes.erase(ID(sv_init_foreign));
 	}
-	pool<RTLIL::Cell*> time0_checks, nba_checks;
+	pool<RTLIL::Cell*> time0_checks, nba_checks, delayed_checks;
 	for (auto c : mod->cells()) {
 		if (c->attributes.count(ID(sv_init_nba))) {
 			c->attributes.erase(ID(sv_init_nba));
@@ -200,8 +208,12 @@ static void check_init_order(RTLIL::Module *mod)
 			c->attributes.erase(ID(sv_init_time0));
 			time0_checks.insert(c);
 		}
+		if (c->attributes.count(ID(sv_init_delayed))) {
+			c->attributes.erase(ID(sv_init_delayed));
+			delayed_checks.insert(c);
+		}
 	}
-	if (changed.empty() && racing.empty())
+	if (changed.empty() && racing.empty() && delayed_checks.empty())
 		return;
 
 	// follow the values forward through connections and combinational cells
@@ -281,6 +293,87 @@ static void check_init_order(RTLIL::Module *mod)
 						return true;
 		return false;
 	};
+	if (!delayed_checks.empty()) {
+		pool<std::string> written_mems;
+		for (auto c : mod->cells())
+			if (c->type.in(ID($memwr), ID($memwr_v2)))
+				written_mems.insert(c->getParam(ID::MEMID).decode_string());
+		pool<RTLIL::SigBit> varying, inputs;
+		for (auto w : mod->wires())
+			if (w->port_input)
+				for (auto b : RTLIL::SigSpec(w))
+					inputs.insert(b);
+		// the input cone of each assumption, through any cell (the $sva
+		// cells of a concurrent one, too)
+		RTLIL::IdString sva_type("\\$sva");   // (a cell of the frontend, Y its output)
+		dict<RTLIL::SigBit, RTLIL::Cell*> cell_of;
+		for (auto c : mod->cells())
+			for (auto &p : c->connections())
+				if (c->type == sva_type ? p.first == ID::Y : c->output(p.first))
+					for (auto b : p.second)
+						if (b.wire)
+							cell_of[b] = c;
+		pool<RTLIL::SigBit> seen;
+		pool<RTLIL::Cell*> seen_cells;
+		std::vector<RTLIL::Cell*> todo;
+		for (auto c : mod->cells())
+			if (c->type == ID($check) && c->getParam(ID::FLAVOR).decode_string() == "assume" && seen_cells.insert(c).second)
+				todo.push_back(c);
+		bool constrained = false;
+		while (!todo.empty() && !constrained) {
+			RTLIL::Cell *c = todo.back();
+			todo.pop_back();
+			std::vector<RTLIL::SigBit> bits;
+			for (auto &p : c->connections())
+				if (!c->output(p.first))
+					for (auto b : p.second)
+						bits.push_back(b);
+			while (!bits.empty() && !constrained) {
+				RTLIL::SigBit b = bits.back();
+				bits.pop_back();
+				if (!b.wire || !seen.insert(b).second)
+					continue;
+				constrained = inputs.count(b) > 0;
+				auto it = drivers.find(b);
+				if (it != drivers.end())
+					for (auto d : it->second)
+						bits.push_back(d);
+				auto ci = cell_of.find(b);
+				if (ci != cell_of.end() && seen_cells.insert(ci->second).second)
+					todo.push_back(ci->second);
+			}
+		}
+		bool top = mod->get_bool_attribute(ID::top);
+		if (!top && mod->design) {
+			bool chosen = false, used = false;
+			for (auto m : mod->design->modules()) {
+				chosen = chosen || m->get_bool_attribute(ID::top);
+				for (auto c : m->cells())
+					used = used || c->type == mod->name ||
+							(c->type.begins_with("$paramod") && c->type.str().find("\\" + mod->name.str().substr(1) + "\\") != std::string::npos);
+			}
+			top = !chosen && !used;
+		}
+		if (constrained || !top)
+			varying = inputs;
+		for (auto c : mod->cells()) {
+			if (ct.cell_evaluable(c->type) || c->type.in(ID($anyconst), ID($allconst)) ||
+					(c->type.in(ID($memrd), ID($memrd_v2)) && !written_mems.count(c->getParam(ID::MEMID).decode_string())))
+				continue;
+			for (auto &p : c->connections())
+				if (c->output(p.first) || !c->known())
+					for (auto b : p.second)
+						if (b.wire)
+							varying.insert(b);
+		}
+		pool<RTLIL::SigBit> may_change = reach(varying);
+		for (auto c : delayed_checks)
+			if (uses(c, may_change)) {
+				log_warning("[sv_degraded] Assertion `%s.%s' in an initial block runs after a delay, which is dropped, and reads a value that may change after time 0.\n",
+						log_id(mod), log_id(c));
+				mark_degraded(mod, stringf("delay dropped before %s, which reads a value that may change after time 0 @%s", log_id(c), c->get_src_attribute().c_str()));
+			}
+	}
 	for (auto c : mod->cells()) {
 		bool is_check = c->type == ID($check);
 		if (nba_checks.count(c) && uses(c, after_nba)) {

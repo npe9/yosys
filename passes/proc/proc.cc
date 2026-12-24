@@ -148,7 +148,7 @@ struct ProcPass : public Pass {
 				for (auto w : mod->wires())
 					any_order = any_order || w->attributes.count(ID(sv_init_wr)) || w->attributes.count(ID(sv_init_nba)) || w->attributes.count(ID(sv_init_race));
 				for (auto c : mod->cells())
-					any_order = any_order || c->attributes.count(ID(sv_init_time0)) || c->attributes.count(ID(sv_init_nba));
+					any_order = any_order || c->attributes.count(ID(sv_init_time0)) || c->attributes.count(ID(sv_init_nba)) || c->attributes.count(ID(sv_init_delayed));
 			}
 			if (any_order)
 				Pass::call(design, "proc_initcheck -order");

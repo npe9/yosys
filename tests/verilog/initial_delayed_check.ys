@@ -1,0 +1,92 @@
+# The delays of an initial block are dropped, so the model has an assertion after
+# one at time 0. ic3 proved x == 3 for `bit [7:0] x = 3; always @(posedge clk)
+# x <= x + 1; initial begin #5; assert (x == 3); end', where a clock edge may come
+# before time 5. A check after a delay that may be positive and that depends on
+# what may change after time 0 (a register, an instance, a memory with a write
+# port, an input that an assumption constrains or of a module that is not the
+# top) makes the module sv_degraded now. Each module is one form.
+logger -expect warning "runs after a delay, which is dropped" 17
+read_verilog -sv -formal <<EOT
+module r1(input clk); bit [7:0] x = 3; always @(posedge clk) x <= x + 1; initial begin #5; assert (x == 3); end endmodule
+module r2(input clk); bit [7:0] x = 3; always @(posedge clk) x <= x + 1; initial begin #5; if (x != 3) assert (0); end endmodule
+module r3(input clk); bit [7:0] x = 3; always @(posedge clk) x <= x + 1; initial begin #5; assume (x == 4); end endmodule
+module r4(input clk); bit [7:0] x = 3; always @(posedge clk) x <= x + 1; initial begin #5; cover (x == 4); end endmodule
+module r5(input clk); bit [7:0] x = 3; wire [7:0] w = x + 1; always @(posedge clk) x <= x + 1; initial begin #5; assert (w == 4); end endmodule
+module r6(input clk); bit [7:0] x = 3; task k; #5; endtask always @(posedge clk) x <= x + 1; initial begin k; assert (x == 3); end endmodule
+module r7(input clk, input w); bit [7:0] x = 3; always @(posedge clk) x <= x + 1; initial begin if (w) #5; assert (x == 3); end endmodule
+module r8(input clk, input [3:0] w); bit [7:0] x = 3; always @(posedge clk) x <= x + 1; initial begin #w; assert (x == 3); end endmodule
+module r9(input clk, input [7:0] i); bit [7:0] x = 3; always_latch if (clk) x = i; initial begin #5; assert (x == 3); end endmodule
+module r10(input clk, input [7:0] i); assume property (@(posedge clk) i == 3); initial begin #5; assert (i == 3); end endmodule
+// an input of a module that another one instantiates, before hierarchy
+module r17(input [7:0] i); initial begin #5; assert (i == 3); end endmodule
+module r17p(input clk); bit [7:0] r = 3; always_ff @(posedge clk) r <= r + 1; r17 u(.i(r)); endmodule
+module r16(input [7:0] i); initial assume (i == 3); initial begin #5; assert (i == 3); end endmodule
+module s(input clk, output bit [7:0] o = 3); always @(posedge clk) o <= o + 1; endmodule
+module r11(input clk); wire [7:0] o; s u(.clk(clk), .o(o)); initial begin #5; assert (o == 3); end endmodule
+// a block's own value before the delay
+module r12(input clk); bit [7:0] x; always @(posedge clk) x <= x + 1; initial begin x = 3; #5; assert (x == 3); end endmodule
+module r13(input clk, input w); bit [7:0] x; always @(posedge clk) x <= x + 1; initial begin x = 3; if (w) #5; assert (x == 3); end endmodule
+// a memory, as registers and kept
+module r14(input clk); bit [7:0] m[0:3]; always @(posedge clk) m[0] <= 1; initial begin m[0] = 3; #5; assert (m[0] == 3); end endmodule
+module r15(input clk, input [9:0] a); bit [7:0] m[0:1023]; always @(posedge clk) m[a] <= 1; initial begin m[0] = 3; #5; assert (m[0] == 3); end endmodule
+EOT
+proc
+select -assert-mod-count 17 A:sv_degraded
+select -assert-none c:* a:sv_init_delayed %i
+logger -check-expected
+design -reset
+
+# proc before flatten: the parent drives the input from a register, or constrains it
+logger -expect warning "runs after a delay, which is dropped" 2
+read_verilog -sv -formal <<EOT
+module sub(input [7:0] i); initial begin #5; assert (i == 3); end endmodule
+module p1(input clk); bit [7:0] r = 3; always_ff @(posedge clk) r <= r + 1; sub u(.i(r)); endmodule
+module p2(input clk, input [7:0] j); assume property (@(posedge clk) j == 3); sub u(.i(j)); endmodule
+EOT
+hierarchy -top p1
+proc
+select -assert-mod-count 1 A:sv_degraded
+design -reset
+read_verilog -sv -formal <<EOT
+module sub(input [7:0] i); initial begin #5; assert (i == 3); end endmodule
+module p2(input clk, input [7:0] j); assume property (@(posedge clk) j == 3); sub u(.i(j)); endmodule
+EOT
+hierarchy -top p2
+proc
+select -assert-mod-count 1 A:sv_degraded
+logger -check-expected
+design -reset
+
+# exact as before: no delay, a zero delay, and a value that nothing changes later
+logger -expect log "k_none: proved" 1
+logger -expect log "k_zero: proved" 1
+logger -expect log "k_own0: proved" 1
+logger -expect log "k_decl: proved" 1
+logger -expect log "k_own: proved" 1
+logger -expect log "k_rom: proved" 1
+logger -expect log "k_any: disproved" 1
+logger -expect log "k_in: disproved" 1
+read_verilog -sv -formal <<EOT
+module k(input clk, input [9:0] a, input [7:0] i, output bit [7:0] q);
+  bit [7:0] x = 3, y, c = 3, d, z = $anyconst;
+  bit [7:0] m[0:1023];
+  always @(posedge clk) begin x <= x + 1; y <= y + 1; q <= m[a]; end
+  initial begin k_none: assert (x == 3); end
+  initial begin #0; k_zero: assert (x == 3); end
+  initial begin y = 3; #0; k_own0: assert (y == 3); end
+  initial begin #5; k_decl: assert (c == 3); end
+  initial begin d = 3; #5; k_own: assert (d == 3); end
+  initial begin m[0] = 3; #5; k_rom: assert (m[0] == 3); end
+  initial begin #5; k_any: assert (z == 3); end
+  // an input is free at each time
+  initial begin #5; k_in: assert (i == 3); end
+endmodule
+EOT
+hierarchy -top k
+proc
+select -assert-none A:sv_degraded
+memory
+sva2check
+async2sync
+ic3
+logger -check-expected

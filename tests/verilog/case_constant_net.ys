@@ -1,0 +1,24 @@
+# A case or ==? on a net with a constant assignment took the constant without
+# converting it to the width and sign of the net: w is 1 here, and the default
+# arm was taken.
+read_verilog -sv <<EOT
+module t(output ok);
+  wire [1:0] w = 5; wire signed [1:0] s = -1; wire [3:0] n = '1; wire [7:0] u = -1;
+  wire q = 2; wire signed [2:0] v = 3'd5; typedef logic [2:0] tt; tt k; assign k = 9;
+  bit [7:0] r;
+  always_comb begin
+    r = 0;
+    case (w) 1: r[0] = 1; default:; endcase
+    case (s) -1: r[1] = 1; default:; endcase
+    case (n) 15: r[2] = 1; default:; endcase
+    case (u) 255: r[3] = 1; default:; endcase
+    case (q) 0: r[4] = 1; default:; endcase
+    case (v) -3: r[5] = 1; default:; endcase
+    case (k) 1: r[6] = 1; default:; endcase
+    r[7] = w ==? 2'b?1;
+  end
+  assign ok = &r && !(w ==? 5);
+endmodule
+EOT
+proc
+sat -verify -prove ok 1

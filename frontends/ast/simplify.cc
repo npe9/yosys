@@ -3297,11 +3297,17 @@ static void absorb_loop_tail(AstNode *block, AstNode *self, size_t from)
 		block->children.push_back(std::move(stmt));
 }
 
-// A net driven by one constant continuous assignment has that constant value.
-static AstNode *constant_cont_driver(AstNode *mod, const std::string &name)
+// A net driven by one constant continuous assignment has that constant value,
+// converted to the type of the net (IEEE 1800-2017 10.7).  An initial block may
+// read the net before the assignment has updated it (4.9.1), so not there.
+static std::unique_ptr<AstNode> constant_cont_driver(AstNode *mod, const AstNode *ident)
 {
+	const std::string &name = ident->str;
+	const AstNode *wire = ident->id2ast;
 	AstNode *found = nullptr;
-	if (!mod)
+	if (!mod || !wire || wire->type != AST_WIRE || (current_always && current_always->type == AST_INITIAL))
+		return nullptr;
+	if (GetSize(wire->dimensions) > 1 || wire->unpacked_dimensions > 0 || (!wire->children.empty() && !wire->range_valid))
 		return nullptr;
 	for (auto &ch : mod->children) {
 		if (!ch || ch->children.size() < 2 || !ch->children[0] || !ch->children[1])
@@ -3316,7 +3322,10 @@ static AstNode *constant_cont_driver(AstNode *mod, const std::string &name)
 			return nullptr;
 		found = ch->children[1].get();
 	}
-	return found;
+	if (!found)
+		return nullptr;
+	int width = wire->range_valid ? std::abs(wire->range_left - wire->range_right) + 1 : 1;
+	return AstNode::mkconst_bits(ident->location, found->bitsAsConst(width).to_bits(), wire->is_signed);
 }
 
 // a user identifier, or a local of an unnamed / for-declaration block
@@ -5772,9 +5781,9 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 		while (lhs->simplify(true, stage, -1, false)) { }
 		while (rhs->simplify(true, stage, -1, false)) { }
 		if (lhs->type == AST_IDENTIFIER && lhs->children.empty()) {
-			AstNode *drv = constant_cont_driver(current_ast_mod, lhs->str);
+			auto drv = constant_cont_driver(current_ast_mod, lhs.get());
 			if (drv)
-				lhs = drv->clone();
+				lhs = std::move(drv);
 		}
 		std::unique_ptr<AstNode> eq;
 		if (str == "meq") {
@@ -8290,9 +8299,9 @@ bool AstNode::simplify(bool const_fold, int stage, int width_hint, bool sign_hin
 			return true;
 		};
 		if (children[0]->type == AST_IDENTIFIER && children[0]->children.empty()) {
-			AstNode *drv = constant_cont_driver(current_ast_mod, children[0]->str);
+			auto drv = constant_cont_driver(current_ast_mod, children[0].get());
 			if (drv)
-				children[0] = drv->clone();
+				children[0] = std::move(drv);
 		}
 		if (children[0]->type == AST_CONSTANT) {
 			children[0]->is_signed = sign_hint;

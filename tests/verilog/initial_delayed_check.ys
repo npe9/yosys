@@ -57,6 +57,59 @@ select -assert-mod-count 1 A:sv_degraded
 logger -check-expected
 design -reset
 
+# the parent is read after proc: proc took the input for a free one, so the
+# instance is refused by hierarchy, and by flatten without it
+logger -expect warning "where proc took an input for a free one" 2
+read_verilog -sv -formal <<EOT
+module late(input [7:0] i); initial begin #5; assert (i == 3); end endmodule
+EOT
+proc
+select -assert-none A:sv_degraded
+select -assert-mod-count 1 A:sv_init_free_inputs
+read_verilog -sv -formal <<EOT
+module lp(input clk); bit [7:0] r = 3; always_ff @(posedge clk) r <= r + 1; late u(.i(r)); endmodule
+EOT
+design -save lp
+hierarchy -top lp
+select -assert-mod-count 1 A:sv_degraded
+design -load lp
+proc
+setattr -mod -set top 1 lp
+flatten
+select -assert-mod-count 1 A:sv_degraded
+logger -check-expected
+design -reset
+
+# an assumption of an instance may constrain the input of the top at time 0
+read_verilog -sv -formal <<EOT
+module sub(input clk, input [7:0] i); reg f = 1; always @(posedge clk) f <= 0; m: assume property (@(posedge clk) !f || i == 3); endmodule
+module q1(input clk, input [7:0] i); sub u(clk, i); initial begin #5; assert (i == 3); end endmodule
+EOT
+design -save q1
+hierarchy -top q1
+proc
+select -assert-mod-count 1 A:sv_degraded
+design -load q1
+hierarchy -top q1
+flatten
+proc
+select -assert-mod-count 1 A:sv_degraded
+design -reset
+
+# but another input stays free
+logger -expect log "assert.*: disproved" 1
+read_verilog -sv -formal <<EOT
+module q2(input clk, input [7:0] i, j); m: assume property (@(posedge clk) j == 3); initial begin #5; assert (i == 3); end endmodule
+EOT
+hierarchy -top q2
+proc
+select -assert-none A:sv_degraded
+sva2check
+async2sync
+ic3
+logger -check-expected
+design -reset
+
 # exact as before: no delay, a zero delay, and a value that nothing changes later
 logger -expect log "k_none: proved" 1
 logger -expect log "k_zero: proved" 1

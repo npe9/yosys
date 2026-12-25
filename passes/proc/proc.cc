@@ -119,6 +119,16 @@ struct ProcPass : public Pass {
 		}
 		extra_args(args, argidx, design);
 
+		// what initial blocks write with the value of a net at time 0:
+		// before the passes below fold a constant net
+		{
+			bool any_net = false;
+			for (auto mod : design->selected_modules())
+				for (auto w : mod->wires())
+					any_net = any_net || w->attributes.count(ID(sv_init_net));
+			if (any_net)
+				Pass::call(design, "proc_initcheck -nets");
+		}
 		Pass::call(design, "proc_clean");
 		if (!ifxmode)
 			Pass::call(design, "proc_rmdead");
@@ -146,7 +156,8 @@ struct ProcPass : public Pass {
 			bool any_order = false;
 			for (auto mod : design->selected_modules()) {
 				for (auto w : mod->wires())
-					any_order = any_order || w->attributes.count(ID(sv_init_wr)) || w->attributes.count(ID(sv_init_nba)) || w->attributes.count(ID(sv_init_race));
+					any_order = any_order || w->attributes.count(ID(sv_init_wr)) || w->attributes.count(ID(sv_init_nba)) || w->attributes.count(ID(sv_init_race)) ||
+							w->attributes.count(ID(sv_init_net)) || w->attributes.count(ID(sv_init_port));
 				for (auto c : mod->cells())
 					any_order = any_order || c->attributes.count(ID(sv_init_time0)) || c->attributes.count(ID(sv_init_nba)) || c->attributes.count(ID(sv_init_delayed));
 			}

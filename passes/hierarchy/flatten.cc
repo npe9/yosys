@@ -63,6 +63,21 @@ IdString concat_name(RTLIL::Cell *cell, IdString const &object_name, const std::
 // wire in a submodule left a flattened design looking clean: the parent
 // takes the template's reasons (each keeps its @file:line; repeats from
 // further instances are not added again)
+// proc took the inputs of `tpl' for free ones (it was not instantiated then)
+// for an assertion after a delay; as an instance, its parent drives them
+static void mark_free_inputs_instance(RTLIL::Module *module, RTLIL::Module *tpl)
+{
+	if (!tpl->has_attribute(ID(sv_init_free_inputs)))
+		return;
+	std::string entry = stringf("assertion after a delay in %s reads an input that proc took for a free one @%s",
+			log_id(tpl), tpl->get_string_attribute(ID(sv_init_free_inputs)).c_str());
+	std::string cur = module->get_string_attribute(ID(sv_degraded));
+	if (cur.find(entry) != std::string::npos)
+		return;
+	log_warning("[sv_degraded] Module `%s' instantiates `%s', where proc took an input for a free one at an assertion after a delay.\n", log_id(module), log_id(tpl));
+	module->set_string_attribute(ID(sv_degraded), cur.empty() ? entry : cur + "; " + entry);
+}
+
 static void inherit_degradation(RTLIL::Module *module, RTLIL::Module *tpl)
 {
 	IdString attr = IdString("\\sv_degraded");
@@ -98,6 +113,7 @@ static void inherit_degradation(RTLIL::Module *module, RTLIL::Module *tpl)
 	}
 	if (tpl->get_bool_attribute(IdString("\\sv_permissive")))
 		module->set_bool_attribute(IdString("\\sv_permissive"));
+	mark_free_inputs_instance(module, tpl);
 }
 
 // remove the frontend's "Identifier `NAME' is implicitly declared." entries

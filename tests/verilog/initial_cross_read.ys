@@ -74,7 +74,7 @@ module k(input clk);
   p_c: assert property (@(posedge clk) cp == 0);
   logic [7:0] d = 3, dp; initial dp = d; initial d = 3;
   p_d: assert property (@(posedge clk) dp == 3);
-  bit [7:0] e, ep; wire [7:0] ew = e; initial e = 0; initial ep = ew;
+  bit [7:0] e, ep; initial e = 0; always_comb ep = e;
   p_e: assert property (@(posedge clk) ep == 0);
   bit [7:0] f; wire [7:0] fw = f; initial f = 1;
   initial begin #5; p_f: assert (f == 1); p_g: assert (fw == 1); end

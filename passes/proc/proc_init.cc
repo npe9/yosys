@@ -145,6 +145,119 @@ static void mark_degraded(RTLIL::Module *mod, const std::string &entry)
 	mod->set_string_attribute(ID(sv_degraded), cur.empty() ? entry : cur + "; " + entry);
 }
 
+// Is this module the top?  Before `hierarchy' has chosen one, a module that no
+// module of the design instantiates is taken for it (guessed).
+static bool is_top(RTLIL::Module *mod, bool &guessed)
+{
+	guessed = false;
+	if (mod->get_bool_attribute(ID::top) || !mod->design)
+		return mod->get_bool_attribute(ID::top);
+	bool chosen = false, used = false;
+	for (auto m : mod->design->modules()) {
+		chosen = chosen || m->get_bool_attribute(ID::top);
+		for (auto c : m->cells())
+			used = used || c->type == mod->name ||
+					(c->type.begins_with("$paramod") && c->type.str().find("\\" + mod->name.str().substr(1) + "\\") != std::string::npos);
+	}
+	guessed = !chosen && !used;
+	return guessed;
+}
+
+static bool bit_masked(const RTLIL::Wire *w, RTLIL::IdString attr, int i)
+{
+	auto it = w->attributes.find(attr);
+	return it != w->attributes.end() && i < GetSize(it->second) && it->second[i] == State::S1;
+}
+
+// An initial block that reads a net at time 0 (sv_init_net, a mask on the
+// $init_race wire of the read) may do so before the continuous assignment or
+// port connection has updated it (IEEE 1800-2017 4.9.1, 4.9.6).  Processes are
+// folded with the net's constant, so before that this marks what they write
+// with such a value, or under such a condition: sv_init_net, or sv_init_port
+// if the value is an input of the top, which is free.
+static void mark_net_reads(RTLIL::Module *mod)
+{
+	bool guessed, top = is_top(mod, guessed);
+	pool<RTLIL::SigBit> net_bits, port_bits;
+	for (auto &conn : mod->connections())
+		for (int i = 0; i < GetSize(conn.first); i++) {
+			RTLIL::SigBit b = conn.first[i], from = conn.second[i];
+			if (b.wire && b.wire->attributes.count(ID(sv_init_race)) && bit_masked(b.wire, ID(sv_init_net), b.offset))
+				(top && from.wire && from.wire->port_input ? port_bits : net_bits).insert(b);
+		}
+	CellTypes ct;
+	ct.setup_internals_eval();
+	ct.setup_stdcells_eval();
+	for (int kind = 0; kind < 2; kind++) {
+		pool<RTLIL::SigBit> &bits = kind ? port_bits : net_bits;
+		RTLIL::IdString attr = kind ? ID(sv_init_port) : ID(sv_init_net);
+		if (bits.empty())
+			continue;
+		pool<RTLIL::SigBit> written;
+		auto any = [&](const RTLIL::SigSpec &sig) {
+			for (auto b : sig)
+				if (b.wire && bits.count(b))
+					return true;
+			return false;
+		};
+		bool changed = true;
+		auto add = [&](RTLIL::SigBit b) {
+			if (b.wire && bits.insert(b).second)
+				changed = true;
+		};
+		auto assign = [&](const RTLIL::SigSig &a, bool all) {
+			for (int i = 0; i < GetSize(a.first); i++)
+				if (all || (a.second[i].wire && bits.count(a.second[i])))
+					add(a.first[i]);
+		};
+		std::function<void(RTLIL::CaseRule*, bool)> follow = [&](RTLIL::CaseRule *cs, bool cond) {
+			for (auto &a : cs->actions)
+				assign(a, cond);
+			for (auto sw : cs->switches) {
+				bool sel = cond || any(sw->signal);
+				for (auto sub : sw->cases)
+					for (auto &cmp : sub->compare)
+						sel = sel || any(cmp);
+				for (auto sub : sw->cases)
+					follow(sub, sel);
+			}
+		};
+		while (changed) {
+			changed = false;
+			for (auto &conn : mod->connections())
+				assign(conn, false);
+			for (auto c : mod->cells()) {
+				if (!ct.cell_evaluable(c->type))
+					continue;
+				bool in = false;
+				for (auto &p : c->connections())
+					in = in || (c->input(p.first) && any(p.second));
+				if (in)
+					for (auto &p : c->connections())
+						if (c->output(p.first))
+							for (auto b : p.second)
+								add(b);
+			}
+			for (auto &it : mod->processes) {
+				follow(&it.second->root_case, false);
+				for (auto sync : it.second->syncs)
+					if (sync->type == RTLIL::SyncType::STa || sync->type == RTLIL::SyncType::STi)
+						for (auto &a : sync->actions) {
+							assign(a, false);
+							for (auto b : a.first)
+								if (b.wire && bits.count(b))
+									written.insert(b);
+						}
+			}
+		}
+		for (auto b : written) {
+			RTLIL::Const mask = b.wire->attributes.count(attr) ? b.wire->attributes.at(attr) : RTLIL::Const(State::S0, b.wire->width);
+			mask.set(b.offset, State::S1);
+			b.wire->attributes[attr] = mask;
+		}
+	}
+}
+
 // What an initial block reads at time 0 must not depend on another initial
 // block, whose order is not defined (IEEE 1800-2017 4.7), nor on when a
 // net follows a variable (4.9.1).  The frontend gives a direct read of a
@@ -163,17 +276,15 @@ static void mark_degraded(RTLIL::Module *mod, const std::string &entry)
 // so it must not depend on what may change after time 0: a register, the
 // output of an instance, a memory with a write port.  An input of the top
 // module has a free value at each time, as in the model, unless an assumption
-// constrains it: then the inputs count, too.  Any other module's input may be
+// (of the module or of an instance) may constrain it: then it counts, too.  Any other module's input may be
 // driven by the parent's registers once flattened, so it counts.  Before
 // `hierarchy' has chosen the top, a module that no module of the design
-// instantiates is taken for one.
+// instantiates is taken for one; that is recorded (sv_init_free_inputs), and
+// hierarchy and flatten refuse an instance of the module that comes later.
 static void check_init_order(RTLIL::Module *mod)
 {
-	auto masked = [](const RTLIL::Wire *w, RTLIL::IdString attr, int i) {
-		auto it = w->attributes.find(attr);
-		return it != w->attributes.end() && i < GetSize(it->second) && it->second[i] == State::S1;
-	};
-	pool<RTLIL::SigBit> changed, racing, foreign, nba;
+	auto masked = bit_masked;
+	pool<RTLIL::SigBit> changed, racing, foreign, nba, nets, updated_nets, port_reads;
 	for (auto w : mod->wires()) {
 		for (int i = 0; i < w->width; i++)
 			if (masked(w, ID(sv_init_wr), i) || masked(w, ID(sv_init_nba), i)) {
@@ -181,15 +292,25 @@ static void check_init_order(RTLIL::Module *mod)
 				if (masked(w, ID(sv_init_nba), i))
 					nba.insert(RTLIL::SigBit(w, i));
 			}
-		if (!w->attributes.count(ID(sv_init_race)))
+		if (!w->attributes.count(ID(sv_init_race))) {
+			// written with what an initial block reads (mark_net_reads)
+			for (int i = 0; i < w->width; i++) {
+				if (masked(w, ID(sv_init_net), i))
+					updated_nets.insert(RTLIL::SigBit(w, i));
+				if (masked(w, ID(sv_init_port), i))
+					port_reads.insert(RTLIL::SigBit(w, i));
+			}
 			continue;
+		}
 		for (int i = 0; i < w->width; i++)
-			(masked(w, ID(sv_init_foreign), i) ? foreign : racing).insert(RTLIL::SigBit(w, i));
+			(masked(w, ID(sv_init_net), i) ? nets : masked(w, ID(sv_init_foreign), i) ? foreign : racing).insert(RTLIL::SigBit(w, i));
 	}
 	for (auto w : mod->wires()) {
 		w->attributes.erase(ID(sv_init_wr));
 		w->attributes.erase(ID(sv_init_nba));
 		w->attributes.erase(ID(sv_init_foreign));
+		w->attributes.erase(ID(sv_init_net));
+		w->attributes.erase(ID(sv_init_port));
 	}
 	pool<RTLIL::Cell*> time0_checks, nba_checks, delayed_checks;
 	for (auto c : mod->cells()) {
@@ -213,8 +334,10 @@ static void check_init_order(RTLIL::Module *mod)
 			delayed_checks.insert(c);
 		}
 	}
-	if (changed.empty() && racing.empty() && delayed_checks.empty())
+	if (changed.empty() && racing.empty() && nets.empty() && updated_nets.empty() && port_reads.empty() && delayed_checks.empty())
 		return;
+
+	bool guessed_top, top = is_top(mod, guessed_top);
 
 	// follow the values forward through connections and combinational cells
 	CellTypes ct;
@@ -268,6 +391,21 @@ static void check_init_order(RTLIL::Module *mod)
 	for (auto b : foreign)
 		if (after_blocks.count(b))
 			racing.insert(b);
+	// A read of a net at time 0 may come before its continuous assignment or
+	// port connection has updated it.  An input of the top has a free value.
+	pool<RTLIL::Wire*> net_writes;
+	for (auto b : updated_nets)
+		if (b.wire->name.isPublic())
+			net_writes.insert(b.wire);
+	for (auto b : nets) {
+		auto it = drivers.find(b);
+		bool port = it != drivers.end() && GetSize(it->second) == 1 && it->second.front().wire->port_input;
+		(port && top ? port_reads : updated_nets).insert(b);
+	}
+	pool<RTLIL::SigBit> after_nets = reach(updated_nets), after_ports;
+	if (guessed_top)
+		after_ports = reach(port_reads);
+	racing.insert(updated_nets.begin(), updated_nets.end());
 	pool<RTLIL::SigBit> unordered = reach(racing), after_nba = reach(nba);
 	auto refuse = [&](const std::string &name, const std::string &src) {
 		log_warning("[sv_degraded] Initial block reads a value for `%s.%s' that depends on the order of initial blocks and net updates at time 0, which is not defined.\n",
@@ -275,6 +413,10 @@ static void check_init_order(RTLIL::Module *mod)
 		mark_degraded(mod, stringf("time-0 value read for %s depends on the order of initial blocks @%s", name.c_str(), src.c_str()));
 	};
 	for (auto w : mod->wires()) {
+		if (net_writes.count(w)) {
+			refuse(log_id(w), w->get_src_attribute());
+			continue;
+		}
 		if (!w->attributes.count(ID(sv_init_drv)) || w->attributes.count(ID(sv_init_late)))
 			continue;
 		bool hit = false;
@@ -316,11 +458,35 @@ static void check_init_order(RTLIL::Module *mod)
 		pool<RTLIL::SigBit> seen;
 		pool<RTLIL::Cell*> seen_cells;
 		std::vector<RTLIL::Cell*> todo;
-		for (auto c : mod->cells())
-			if (c->type == ID($check) && c->getParam(ID::FLAVOR).decode_string() == "assume" && seen_cells.insert(c).second)
+		auto is_assume = [](RTLIL::Cell *c) {
+			return c->type == ID($check) ? c->getParam(ID::FLAVOR).decode_string() == "assume" :
+					c->type.in(ID($assume), ID($fair));
+		};
+		// an instance may assume on what the module drives into it (proc
+		// may run before flatten); a module not read yet may, too
+		pool<RTLIL::Module*> visited;
+		std::function<bool(RTLIL::Cell*)> may_assume = [&](RTLIL::Cell *c) {
+			if (is_assume(c))
+				return true;
+			if (c->type == sva_type || (c->type.begins_with("$") && !c->type.begins_with("$paramod")))
+				return false;
+			RTLIL::Module *m = mod->design ? mod->design->module(c->type) : nullptr;
+			if (m == nullptr)
+				return true;
+			if (!visited.insert(m).second)
+				return false;
+			for (auto sub : m->cells())
+				if (may_assume(sub))
+					return true;
+			return false;
+		};
+		for (auto c : mod->cells()) {
+			visited.clear();
+			if (may_assume(c) && seen_cells.insert(c).second)
 				todo.push_back(c);
-		bool constrained = false;
-		while (!todo.empty() && !constrained) {
+		}
+		pool<RTLIL::SigBit> constrained;
+		while (!todo.empty()) {
 			RTLIL::Cell *c = todo.back();
 			todo.pop_back();
 			std::vector<RTLIL::SigBit> bits;
@@ -328,12 +494,13 @@ static void check_init_order(RTLIL::Module *mod)
 				if (!c->output(p.first))
 					for (auto b : p.second)
 						bits.push_back(b);
-			while (!bits.empty() && !constrained) {
+			while (!bits.empty()) {
 				RTLIL::SigBit b = bits.back();
 				bits.pop_back();
 				if (!b.wire || !seen.insert(b).second)
 					continue;
-				constrained = inputs.count(b) > 0;
+				if (inputs.count(b))
+					constrained.insert(b);
 				auto it = drivers.find(b);
 				if (it != drivers.end())
 					for (auto d : it->second)
@@ -343,19 +510,7 @@ static void check_init_order(RTLIL::Module *mod)
 					todo.push_back(ci->second);
 			}
 		}
-		bool top = mod->get_bool_attribute(ID::top);
-		if (!top && mod->design) {
-			bool chosen = false, used = false;
-			for (auto m : mod->design->modules()) {
-				chosen = chosen || m->get_bool_attribute(ID::top);
-				for (auto c : m->cells())
-					used = used || c->type == mod->name ||
-							(c->type.begins_with("$paramod") && c->type.str().find("\\" + mod->name.str().substr(1) + "\\") != std::string::npos);
-			}
-			top = !chosen && !used;
-		}
-		if (constrained || !top)
-			varying = inputs;
+		varying = top ? constrained : inputs;
 		for (auto c : mod->cells()) {
 			if (ct.cell_evaluable(c->type) || c->type.in(ID($anyconst), ID($allconst)) ||
 					(c->type.in(ID($memrd), ID($memrd_v2)) && !written_mems.count(c->getParam(ID::MEMID).decode_string())))
@@ -367,6 +522,12 @@ static void check_init_order(RTLIL::Module *mod)
 							varying.insert(b);
 		}
 		pool<RTLIL::SigBit> may_change = reach(varying);
+		if (guessed_top) {
+			pool<RTLIL::SigBit> from_inputs = reach(inputs);
+			for (auto c : delayed_checks)
+				if (uses(c, from_inputs))
+					mod->set_string_attribute(ID(sv_init_free_inputs), c->get_src_attribute());
+		}
 		for (auto c : delayed_checks)
 			if (uses(c, may_change)) {
 				log_warning("[sv_degraded] Assertion `%s.%s' in an initial block runs after a delay, which is dropped, and reads a value that may change after time 0.\n",
@@ -376,6 +537,8 @@ static void check_init_order(RTLIL::Module *mod)
 	}
 	for (auto c : mod->cells()) {
 		bool is_check = c->type == ID($check);
+		if (is_check && uses(c, after_ports))
+			mod->set_string_attribute(ID(sv_init_free_inputs), c->get_src_attribute());
 		if (nba_checks.count(c) && uses(c, after_nba)) {
 			log_warning("[sv_degraded] Assertion `%s.%s' in an initial block runs after a delay that may be zero and reads a variable with a nonblocking assignment at time 0, which takes effect later.\n",
 					log_id(mod), log_id(c));
@@ -384,7 +547,7 @@ static void check_init_order(RTLIL::Module *mod)
 		}
 		if ((is_check && uses(c, unordered)) ||
 				((time0_checks.count(c) || (c->type.in(ID($meminit), ID($meminit_v2)) && !c->attributes.count(ID(sv_init_late)))) &&
-				uses(c, after_blocks)))
+				(uses(c, after_blocks) || uses(c, after_nets))))
 			refuse(is_check ? log_id(c) : RTLIL::unescape_id(c->getParam(ID::MEMID).decode_string()), c->get_src_attribute());
 	}
 }
@@ -406,13 +569,17 @@ struct ProcInitCheckPass : public Pass {
 	void help() override
 	{
 		log("\n");
-		log("    proc_initcheck [-order] [selection]\n");
+		log("    proc_initcheck [-nets | -order] [selection]\n");
 		log("\n");
 		log("This pass checks the wires an initial block drives continuously (attribute\n");
 		log("sv_init_drv): each must be driven by a time-0 constant ($anyconst counts when\n");
 		log("it is the only driver).  A module with a wire that is not is marked\n");
 		log("(* sv_degraded *), also for a variable or memory that an initial block writes\n");
 		log("after a delay (attribute sv_init_late).\n");
+		log("\n");
+		log("    -nets\n");
+		log("        mark what initial blocks write with the value of a net at time 0, for\n");
+		log("        -order. Run this before the processes are converted.\n");
 		log("\n");
 		log("    -order\n");
 		log("        check only what initial blocks read at time 0: a value that depends\n");
@@ -424,7 +591,13 @@ struct ProcInitCheckPass : public Pass {
 	{
 		log_header(design, "Executing PROC_INITCHECK pass (check initial-block drivers).\n");
 		bool order = args.size() > 1 && args[1] == "-order";
-		extra_args(args, order ? 2 : 1, design);
+		bool nets = args.size() > 1 && args[1] == "-nets";
+		extra_args(args, order || nets ? 2 : 1, design);
+		if (nets) {
+			for (auto mod : design->selected_modules())
+				mark_net_reads(mod);
+			return;
+		}
 		if (order) {
 			for (auto mod : design->selected_modules())
 				check_init_order(mod);

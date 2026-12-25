@@ -2434,6 +2434,23 @@ struct HierarchyPass : public Pass {
 			}
 		}
 
+		// proc took the inputs of a module that was not instantiated then for
+		// free ones, at an assertion after a delay; an instance drives them
+		for (auto module : design->modules())
+			for (auto cell : module->cells()) {
+				RTLIL::Module *tpl = design->module(cell->type);
+				if (tpl == nullptr || !tpl->has_attribute(ID(sv_init_free_inputs)))
+					continue;
+				std::string entry = stringf("assertion after a delay in %s reads an input that proc took for a free one @%s",
+						log_id(tpl), tpl->get_string_attribute(ID(sv_init_free_inputs)).c_str());
+				std::string cur = module->get_string_attribute(ID(sv_degraded));
+				if (cur.find(entry) != std::string::npos)
+					continue;
+				log_warning("[sv_degraded] Module `%s' instantiates `%s', where proc took an input for a free one at an assertion after a delay.\n",
+						log_id(module), log_id(tpl));
+				module->set_string_attribute(ID(sv_degraded), cur.empty() ? entry : cur + "; " + entry);
+			}
+
 		for (auto module : blackbox_derivatives)
 			design->remove(module);
 

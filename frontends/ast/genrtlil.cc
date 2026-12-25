@@ -28,6 +28,7 @@
 
 #include "kernel/log.h"
 #include "kernel/utils.h"
+#include "kernel/celltypes.h"
 #include "libs/sha1/sha1.h"
 #include "ast.h"
 
@@ -397,6 +398,8 @@ namespace {
 		dict<RTLIL::SigBit, RTLIL::SigBit> decl_value;
 		dict<RTLIL::SigBit, RTLIL::Process*> decl_proc;
 		pool<RTLIL::SigBit> always_bits;                 // an always block writes these, too
+		pool<RTLIL::SigBit> cont_bits;                   // a continuous assignment or a port drives these
+		pool<RTLIL::SigBit> net_reads;                   // of cont_bits, the ones this initial block reads at time 0
 		// The place in the initial block that is being lowered.  NBA_PENDING:
 		// after a delay that may be zero (#0), so the blocking assignments of
 		// time 0 are made, but the nonblocking ones may not be (4.4.2).
@@ -470,6 +473,31 @@ void AST_INTERNAL::init_order_begin(const AstNode *mod)
 		for (auto bit : bits)
 			init_order.writers[bit]++;
 	}
+	// a continuous assignment is a process, too: an initial block may read
+	// its net at time 0 before or after it is updated (IEEE 1800-2017 4.9.1, 4.9.6)
+	for (auto wire : current_module->wires())
+		if (wire->port_input)
+			for (auto bit : RTLIL::SigSpec(wire))
+				init_order.cont_bits.insert(bit);
+	pool<RTLIL::SigBit> free_bits;
+	for (auto cell : current_module->cells()) {
+		if (cell->type.in(ID($anyconst), ID($allconst), ID($anyseq), ID($allseq))) {
+			for (auto bit : cell->getPort(ID::Y))
+				free_bits.insert(bit);   // no update: a free value at each time
+			continue;
+		}
+		bool known = yosys_celltypes.cell_known(cell->type);
+		for (auto &p : cell->connections())
+			if (known ? yosys_celltypes.cell_output(cell->type, p.first) : true)
+				for (auto bit : p.second)
+					if (bit.wire && (known || (!init_order.writers.count(bit) && !init_order.always_bits.count(bit) &&
+							!bit.wire->attributes.count(ID::init))))
+						init_order.cont_bits.insert(bit);
+	}
+	for (auto &conn : current_module->connections())
+		for (int i = 0; i < GetSize(conn.first); i++)
+			if (conn.first[i].wire && !free_bits.count(conn.second[i]))
+				init_order.cont_bits.insert(conn.first[i]);
 }
 
 void AST_INTERNAL::init_order_end()
@@ -821,8 +849,11 @@ struct AST_INTERNAL::ProcessGenerator
 			values[bit] = init_order.decl_value.count(bit) ? init_order.decl_value.at(bit) : init_default_value(bit);
 		}
 		pool<RTLIL::SigBit> own = written.to_sigbit_pool(), foreign;
+		init_order.net_reads.clear();
 		find_foreign_reads(always.get(), own, foreign);
 		for (auto bit : foreign)
+			racing.append(bit);
+		for (auto bit : init_order.net_reads)
 			racing.append(bit);
 		dict<RTLIL::Wire*, RTLIL::Wire*> unknown;
 		for (auto bit : racing) {
@@ -837,16 +868,34 @@ struct AST_INTERNAL::ProcessGenerator
 				foreign_race[bit] = RTLIL::SigBit(wire, bit.offset);
 				set_bit_mask(foreign_race.at(bit), ID(sv_init_foreign));
 				current_module->connect(foreign_race.at(bit), bit);
+			} else if (init_order.net_reads.count(bit)) {
+				// the value of a net is kept (one legal order), and proc
+				// refuses what depends on it
+				foreign_race[bit] = RTLIL::SigBit(wire, bit.offset);
+				set_bit_mask(foreign_race.at(bit), ID(sv_init_net));
+				current_module->connect(foreign_race.at(bit), bit);
 			}
 		}
 		return values;
 	}
 
+	// A concurrent assertion samples its operands at the ticks of its clock,
+	// also in an initial block (IEEE 1800-2017 16.14.6.1): no time-0 read.
+	static bool is_clocked_property(const AstNode *node)
+	{
+		return node->type == AST_SVA && node->str == "spec" && !node->children.empty() && node->children[0] &&
+				node->children[0]->type == AST_SVA && node->children[0]->str != "no_clock";
+	}
+
 	// The bits an initial block reads at time 0 and only other initial blocks
 	// write: the read may come before or after the write (IEEE 1800-2017 4.7).
+	// Also the nets (init_order.net_reads): a continuous assignment or a port
+	// may update one before or after the read.
 	// Returns true if a delay that is always taken ends time 0.
 	bool find_foreign_reads(AstNode *node, const pool<RTLIL::SigBit> &own, pool<RTLIL::SigBit> &foreign)
 	{
+		if (is_clocked_property(node))
+			return false;
 		if (node->type == AST_TCALL && node->str == "\\$sv_delay")
 			return true;   // of a zero delay, too: proc_initcheck judges what follows
 		if (node->type == AST_IDENTIFIER)
@@ -859,6 +908,9 @@ struct AST_INTERNAL::ProcessGenerator
 					for (auto bit : fixed ? node->genRTLIL() : RTLIL::SigSpec(wire))
 						if (bit.wire && init_order.writers.count(bit) && !own.count(bit))
 							foreign.insert(bit);
+						else if (bit.wire && bit.wire->name.isPublic() && init_order.cont_bits.count(bit) &&
+								!init_order.writers.count(bit) && !init_order.decl_value.count(bit))
+							init_order.net_reads.insert(bit);
 			}
 		bool is_assign = node->type == AST_ASSIGN_EQ || node->type == AST_ASSIGN_LE;
 		for (auto &child : node->children) {
@@ -1466,7 +1518,12 @@ struct AST_INTERNAL::ProcessGenerator
 					cellname = ast->str;
 				check_unique_id(current_module, cellname, ast, "procedural assertion");
 
-				RTLIL::SigSpec check = ast->children[0]->genWidthRTLIL(-1, false, &subst_rvalue_map.stdmap());
+				dict<RTLIL::SigBit, RTLIL::SigBit> operands = subst_rvalue_map.stdmap();
+				bool clocked = is_clocked_property(ast->children[0].get());
+				if (clocked)
+					for (auto &it : foreign_race)
+						operands.erase(it.first);
+				RTLIL::SigSpec check = ast->children[0]->genWidthRTLIL(-1, false, &operands);
 				if (GetSize(check) != 1)
 					check = current_module->ReduceBool(NEW_ID, check);
 
@@ -1504,9 +1561,9 @@ struct AST_INTERNAL::ProcessGenerator
 				cell->setPort(ID::TRG, triggers);
 				cell->setPort(ID::EN, en);
 				cell->setPort(ID::A, check);
-				if (init_order.region == InitOrder::TIME0)
+				if (!clocked && init_order.region == InitOrder::TIME0)
 					cell->set_bool_attribute(ID(sv_init_time0));
-				if (init_order.region == InitOrder::NBA_PENDING)
+				if (!clocked && init_order.region == InitOrder::NBA_PENDING)
 					cell->set_bool_attribute(ID(sv_init_nba));
 				// time may have passed: the model checks it at time 0
 				if (init_order.region != InitOrder::NO_INITIAL && init_order.maybe_later)

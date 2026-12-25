@@ -1,0 +1,130 @@
+# An initial block that reads a net at time 0 may do so before the continuous
+# assignment or the port connection has updated it (IEEE 1800-2017 4.9.1, 4.9.6).
+# ic3 proved p == 1 for `wire [7:0] w = 1; initial p = w;'.
+read_verilog -sv -formal <<EOT
+module n1(input clk); wire [7:0] w = 1; bit [7:0] p; initial p = w; a1: assert property (@(posedge clk) p == 1); endmodule
+module n2(input clk); bit [7:0] x = 1; wire [7:0] w; assign w = x; bit [7:0] p; initial p = w; endmodule
+module n3(input clk); wire [7:0] w = 1; bit [7:0] p; initial p = w; always @(posedge clk) p <= p; endmodule
+module n4; wire [7:0] w = 1; initial a1: assert (w == 1); endmodule
+module n5; wire w = 0; initial if (w) a1: assert (0); endmodule
+module n6(output bit [7:0] p); wire [1:0] w = 1; initial case (w) 1: p = 1; default: p = 2; endcase endmodule
+module n7(output bit [7:0] p); wire [7:0] w = 1; function [7:0] f(input [7:0] k); f = w + k; endfunction initial p = f(0); endmodule
+module n8(input [1:0] a, output [7:0] q); wire [7:0] w = 1; bit [7:0] m[0:3]; initial for (int i = 0; i < 4; i++) m[i] = w; assign q = m[a]; endmodule
+module s(output [7:0] o); assign o = 1; endmodule module n9(output bit [7:0] p); wire [7:0] w; s u(w); initial p = w; endmodule
+EOT
+proc
+select -assert-mod-count 9 A:sv_degraded
+design -reset
+
+# a port of an instance, in both orders of proc and flatten
+read_verilog -sv -formal <<EOT
+module s(input [7:0] w, output bit [7:0] p); initial p = w; endmodule
+module c(input [7:0] w); initial a1: assert (w == 1); endmodule
+module t(output [7:0] p); s u(8'd1, p); c v(8'd1); endmodule
+EOT
+design -save ports
+hierarchy -top t
+proc
+flatten
+select -assert-mod-count 1 A:sv_degraded
+design -load ports
+hierarchy -top t
+flatten
+proc
+select -assert-mod-count 1 A:sv_degraded
+design -reset
+
+# the value is kept, for synthesis
+read_verilog -sv <<EOT
+module v(input clk, input d, output reg [7:0] r, output ok); wire [7:0] w = 8; initial r = w; always @(posedge clk) if (d) r <= r; assign ok = r == 8; endmodule
+EOT
+proc
+opt
+sat -verify -prove ok 1 -seq 0 -set-init-def
+design -reset
+
+# Exact: a parameter, a variable's declaration, a read after a delay or by
+# other logic, a free constant; a port of the top is free.
+logger -expect log "p_[a-z]*: proved" 6
+logger -expect log "d_[a-z]*: disproved" 2
+read_verilog -sv -formal <<EOT
+module k(input clk, input [7:0] i);
+  localparam [7:0] a = 1; bit [7:0] ap; initial ap = a;
+  p_a: assert property (@(posedge clk) ap == 1);
+  bit [7:0] b = 1, bp; e u(b); initial bp = b;
+  p_b: assert property (@(posedge clk) bp == 1);
+  wire [7:0] c = 1; initial begin #1; p_c: assert (c == 1); end
+  bit [7:0] cp = 1; always @(posedge clk) cp <= c;
+  p_d: assert property (@(posedge clk) cp == 1);
+  (* anyconst *) reg [7:0] f; bit [7:0] fp; initial fp = f;
+  p_f: assert property (@(posedge clk) fp == f);
+  bit g = 1; initial $display("%d", c);
+  p_g: assert property (@(posedge clk) g);
+  initial d_i: assert (i == 1);
+  initial if (i == 2) d_j: assert (0);
+endmodule
+module e(input [7:0] i); endmodule
+EOT
+hierarchy -top k
+proc
+flatten
+select -assert-none A:sv_degraded
+opt -full
+sva2check
+async2sync
+ic3
+logger -check-expected
+design -reset
+
+# A concurrent assertion in an initial block samples its operands at the ticks
+# of its clock (16.14.6.1), so it reads nothing at time 0: exact, also when the
+# block or another one uses the same net or variable.
+logger -expect log "q_[a-z]*: proved" 4
+logger -expect log "r_[a-z]*: disproved" 2
+read_verilog -sv -formal <<EOT
+module s(input clk);
+  bit [3:0] t = 0; always @(posedge clk) if (t != 15) t <= t + 1;
+  wire w = 1, x = t != 7;
+  bit a; initial a = 1;
+  initial q_w: assert property (@(posedge clk) w);
+  initial q_a: assert property (@(posedge clk) a);
+  initial begin $display("%b%b", w, a); q_m: assert property (@(posedge clk) always w && a); end
+  initial q_t: assert property (@(posedge clk) t == 0);
+  initial r_x: assert property (@(posedge clk) always x);
+  initial r_n: assert property (@(posedge clk) !w);
+endmodule
+EOT
+hierarchy -top s
+sva2check
+proc
+select -assert-none A:sv_degraded
+async2sync
+flatten
+ic3
+logger -check-expected
+design -reset
+
+# ... but its enabling condition is read at time 0
+read_verilog -sv -formal <<EOT
+module s(input clk);
+  wire w = 1;
+  initial if (w) q: assert property (@(posedge clk) 0);
+endmodule
+EOT
+hierarchy -top s
+sva2check
+proc
+select -assert-mod-count 1 A:sv_degraded
+design -reset
+
+# the module was taken for the top, and is an instance after all
+read_verilog -sv -formal <<EOT
+module c(input [7:0] w); initial a1: assert (w == 1); endmodule
+EOT
+proc
+select -assert-none A:sv_degraded
+read_verilog -sv -formal <<EOT
+module t; c v(8'd1); endmodule
+EOT
+hierarchy -top t
+select -assert-mod-count 1 A:sv_degraded
